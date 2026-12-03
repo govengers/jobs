@@ -484,11 +484,12 @@ func TestTheNextRunReadNeverScansTheTable(t *testing.T) {
 INSERT INTO govengers_jobs (queue, kind, payload, status, run_at, maximum_attempts, finished_at)
 SELECT 'mail', 'mail.send', '{}', $1, now() + $2::bigint * interval '1 second', 1, CASE WHEN $1 = 'completed' THEN now() END
 FROM generate_series(1, $3::integer)`
+	// The shape is the smallest that turned the former EXISTS probe into a sequential scan.
 	for _, rows := range []struct {
 		status  string
 		seconds int64
 		count   int
-	}{{"completed", -3600, 200000}, {"pending", 3600, 20000}, {"pending", -60, 20000}} {
+	}{{"completed", -3600, 20000}, {"pending", 3600, 2000}, {"pending", -60, 2000}} {
 		_, err := pool.Exec(ctx, load, rows.status, rows.seconds, rows.count)
 		require.NoError(t, err)
 	}
