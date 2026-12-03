@@ -23,7 +23,14 @@ const (
 	maximumOverdueDoublings = 7
 )
 
-// WakeFeed tells a worker that a queue may have new work before its PollInterval elapsed;
+// WakeFeed tells a worker that a queue may have new work before its PollInterval elapsed.
+// A notification wakes the queue on every replica that consumes it: each claims, and a claim
+// that leaves slots free reads the next run time too. A wake costs up to two round trips per
+// replica (wakes during a claim are coalesced into one), where polling costs one claim per queue,
+// replica and PollInterval. With N replicas and R spread-out enqueues per second that is up to
+// 2·N·R round trips per second against N: a queue that receives many jobs a second on many
+// replicas, and can wait for its pickup, is cheaper to poll (J63).
+//
 // postgresadapter.Listener implements it on PostgreSQL LISTEN/NOTIFY (J63). Run delivers to
 // receiver until ctx is cancelled and then returns ctx's error; any other return is reported to
 // the Observer as a failed OperationListen and leaves the queues on their PollInterval. A feed

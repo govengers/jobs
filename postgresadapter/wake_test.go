@@ -310,7 +310,7 @@ func TestTheListenerWakesReconnectsAndResyncs(t *testing.T) {
 	enqueue(t, notifying, pool, nil)
 	enqueue(t, store, pool, nil) // no notification
 	events.await(t, func(e *feedEvents) bool { return len(e.wakes) == 1 })
-	_, err = pool.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1", "LISTEN "+postgresadapter.WakeChannel)
+	_, err = pool.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query = $1", "LISTEN "+postgresadapter.WakeChannel)
 	require.NoError(t, err)
 	events.await(t, func(e *feedEvents) bool { return e.resyncs == 2 })
 

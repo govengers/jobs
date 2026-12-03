@@ -37,15 +37,19 @@ type Options struct {
 	// rescue and Retry. It is sent by the write's own statement, in the caller's transaction,
 	// and delivered when it commits, so a rolled-back enqueue wakes nobody; the notifications of
 	// one transaction for one queue are delivered once. Turn it on for every store that writes
-	// jobs of the queues a worker with a Listener consumes (J63). PostgreSQL then takes its
-	// notification lock while such a transaction commits, which serializes these commits, and
-	// refuses PREPARE TRANSACTION after a notification: keep it off where enqueues run in
-	// two-phase commits.
+	// jobs of the queues a worker with a Listener consumes (J63).
+	//
+	// Costs. PostgreSQL holds one cluster-wide notification lock from the start of a notifying
+	// commit through its WAL flush, so the notifying commits of every database of the cluster
+	// (livewire's triggers included) run one after the other: about one per flush latency,
+	// several hundred to a thousand per second on disks that flush in 1 to 2 ms, however many
+	// connections enqueue. PostgreSQL also refuses PREPARE TRANSACTION after a notification:
+	// keep Notify off where enqueues run in two-phase commits.
 	//
 	// Notifications wait in PostgreSQL's notification queue (8 GB by default) until every
-	// session listening on any channel of the database cluster has read them. A listener that
-	// stops reading, typically a session that LISTENs and then idles inside an open transaction,
-	// pins the queue; once it is full, every notifying commit fails, so the enqueuing
+	// session listening on any channel of the database cluster has read them, the listeners of
+	// other applications and databases included. Any listener that stops reading, typically a
+	// session that LISTENs and then idles inside an open transaction, pins the queue; once it is full, every notifying commit fails, so the enqueuing
 	// transaction of the caller aborts with an error (SQLSTATE 54000 "too many notifications in
 	// the NOTIFY queue"). Watch SELECT pg_notification_queue_usage() (the fraction in use;
 	// PostgreSQL also logs a warning from half full on, naming the blocking process) and end the
