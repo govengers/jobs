@@ -656,6 +656,24 @@ func TestAPanickingNextIsTheSchedulesError(t *testing.T) {
 // The store reaches its tables through the pool's search_path (Options.Pool), not through public.
 func TestTheStoreWorksInTheSchemaOfTheSearchPath(t *testing.T) {
 	ctx := context.Background()
+	pool := poolInSchema(t)
+	store, err := postgresadapter.New(&postgresadapter.Options{Pool: pool})
+	require.NoError(t, err)
+
+	id := enqueue(t, store, pool, nil)
+	claim := claimOne(t, store, lease)
+	stored, err := store.Finish(ctx, &jobs.Finish{Lease: claim.Lease, Status: jobs.StatusCompleted})
+
+	require.NoError(t, err)
+	require.Equal(t, jobs.StatusCompleted, stored)
+	require.Equal(t, jobs.StatusCompleted, get(t, store, id).Status)
+}
+
+// poolInSchema returns a pool whose search_path reaches the jobs tables in the schema tenant
+// only, not in public.
+func poolInSchema(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
 	empty := postgrestest.NewMigrated(t)
 	_, err := empty.Exec(ctx, "CREATE SCHEMA tenant")
 	require.NoError(t, err)
@@ -671,14 +689,5 @@ func TestTheStoreWorksInTheSchemaOfTheSearchPath(t *testing.T) {
 	var inPublic bool
 	require.NoError(t, pool.QueryRow(ctx, "SELECT to_regclass('public.govengers_jobs') IS NOT NULL").Scan(&inPublic))
 	require.False(t, inPublic)
-	store, err := postgresadapter.New(&postgresadapter.Options{Pool: pool})
-	require.NoError(t, err)
-
-	id := enqueue(t, store, pool, nil)
-	claim := claimOne(t, store, lease)
-	stored, err := store.Finish(ctx, &jobs.Finish{Lease: claim.Lease, Status: jobs.StatusCompleted})
-
-	require.NoError(t, err)
-	require.Equal(t, jobs.StatusCompleted, stored)
-	require.Equal(t, jobs.StatusCompleted, get(t, store, id).Status)
+	return pool
 }

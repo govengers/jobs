@@ -24,10 +24,32 @@ Register every handler before `Run`. While `Run` runs, `Run`, `RunDue` and `Hand
 |--------|---------|---------|
 | `Concurrency` | 1 | jobs of this queue running at once in this process |
 | `LeaseDuration` | 30 s | how long a claim holds a job without a heartbeat (minimum 30 ms) |
-| `PollInterval` | 1 s | how long an idle queue waits before it looks again; a full batch polls again at once |
+| `PollInterval` | 1 s, 30 s with a `WakeFeed` | how long an idle queue waits before it looks again; a full batch polls again at once. With a `WakeFeed` it is only the safety net ([Wake on enqueue](#wake-on-enqueue)) |
 | `ProgressInterval` | 1 s | the shortest time between two progress writes of one attempt ([Progress-and-Results](Progress-and-Results.md)) |
 
 The worker claims only as many jobs as it has free slots, so no claimed job waits in memory while its lease runs out.
+
+## Wake on enqueue
+
+Without more wiring an idle queue polls every `PollInterval` (1 s), so a job enqueued into an idle queue waits up to a second. With the wake on enqueue it starts within milliseconds of its commit (J63):
+
+```go
+// every store that enqueues jobs of the woken queues, in the API and in the worker processes
+jobStore, err := postgresadapter.New(&postgresadapter.Options{Pool: pool, Notify: true})
+
+// every worker process: one dedicated connection that LISTENs
+listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{DSN: configuration.DatabaseDirectURL})
+worker, err := jobs.NewWorker(&jobs.WorkerOptions{Store: jobStore, Queues: queues, WakeFeed: listener})
+```
+
+- **Enqueue side.** With `Notify`, every write of the store that leaves a job pending (an enqueue, a schedule, a retry, a snooze, a release, a rescue, an admin `Retry`) sends `pg_notify('govengers_jobs', <queue>)` in its own statement. It runs in your transaction and is delivered at commit: a rolled-back enqueue wakes nobody, and a transaction that enqueues a thousand jobs of one queue sends one notification. It needs no schema and works through PgBouncer in transaction mode and on livewire's transaction.
+- **Worker side.** The `Listener` holds one session per process, LISTENs on `govengers_jobs` and wakes the named queue. Wakes are coalesced: any number of them between two claims costs one claim, so a burst of enqueues does not turn into a burst of claims. LISTEN needs a session of its own: give the listener a DSN that reaches PostgreSQL directly (or a session-mode pool), not PgBouncer in transaction mode. `ListenerOptions.Connect` takes a function instead, for a token-based login.
+- **Scheduled jobs.** A job with a later `RunAt`, a snooze and a retry with a backoff need no notification at their time: after every claim that left slots free the worker reads the earliest future run of the queue and arms a timer for it, re-armed on every wake. Such a job starts at its time when a worker read it before (its enqueue's notification makes every worker read) and has a free slot, otherwise when a slot frees, at the latest one `PollInterval` later.
+- **Safety net.** The poll stays, every 30 s by default with a `WakeFeed` (set `PollInterval` to change it). It serves what no notification reports: a store without `Notify`, raw SQL, a replica of an older version during the rollout. After every (re)connect the listener resyncs: every queue claims once, which picks up what was enqueued while it was down. A failed claim is retried after at most 1 s.
+- **Cost.** A notification wakes the queue on every replica that consumes it. Each replica claims, and a claim that leaves slots free reads the next run time too: up to two round trips per replica and wake, where polling costs one claim per replica and `PollInterval`. Wakes that arrive during a claim are coalesced, and a queue whose slots are all busy does not claim at all. With N replicas and R spread-out enqueues per second that is up to 2·N·R round trips per second against N. Poll instead (no `WakeFeed`, no `Notify`) when a queue receives many jobs a second on many replicas and a pickup within a second is good enough, or when the cluster's notifying commits approach the ceiling of the notification lock ([Postgres-Store](Postgres-Store.md)).
+- **Observability.** Every claim reports why it ran (`Operation.Wake`: `start`, `notification`, `resync`, `timer`, `poll`, `slot`, `backlog`); see [Observability](Observability.md#metrics).
+
+Without a `WakeFeed` nothing changes: the queues poll every second, as in every earlier version.
 
 ## Outcomes
 

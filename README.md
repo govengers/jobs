@@ -73,12 +73,24 @@ return nil
 
 The tables come from `postgresadapter.MigrationV1` and `MigrationV2`, which you run from your goose migrations. Nothing runs DDL at startup.
 
+### Wake on enqueue
+
+By default an idle queue polls every second. To start a job within milliseconds of its commit, let the store notify and the worker listen (PostgreSQL LISTEN/NOTIFY, no schema change):
+
+```go
+jobStore, err := postgresadapter.New(&postgresadapter.Options{Pool: pool, Notify: true}) // every store that enqueues
+listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{DSN: directDSN}) // a session, not PgBouncer in transaction mode
+worker, err := jobs.NewWorker(&jobs.WorkerOptions{Store: jobStore, Queues: queues, WakeFeed: listener})
+```
+
+The notification is sent at commit, so a rolled-back enqueue wakes nobody. A job scheduled for later starts on a timer the worker arms for the earliest run it knows of. The poll stays as the safety net, every 30 s with a `WakeFeed`; after a lost connection the listener reconnects and every queue claims once. `<ns>_jobs_claimed_total{wake}` shows whether notifications or the safety poll find the jobs. Details in [Worker](docs/wiki/Worker.md#wake-on-enqueue).
+
 ## Packages
 
 | Import `github.com/govengers/jobs/...` | Holds | Depends on |
 |---|---|---|
 | (root) `jobs` | `Kind`, `Worker`, `Handle`, outcomes, `Schedule`, `Store`, `Observer`, `Propagator` | uuid, x/sync |
-| `postgresadapter` | the `Store`: `Enqueue`, admin `Get`/`List`/`Cancel`/`Retry`, the job `View`, `QueueDepths`, `MigrationV1`, `MigrationV2`, `LivewireTriggerSQL` | pgx/v5 |
+| `postgresadapter` | the `Store`: `Enqueue`, admin `Get`/`List`/`Cancel`/`Retry`, the job `View`, `QueueDepths`, `MigrationV1`, `MigrationV2`, `LivewireTriggerSQL`; the wake `Listener` | pgx/v5 |
 | `livewireadapter` | the live, read-only `jobs` resource and the `cancelJob`/`retryJob` mutations for a livewire registry, authorization from the application | govengers/livewire |
 | `wideeventadapter` | one wide event per attempt (LOG-001) | wide-event-logger |
 | `authadapter` | carries the `auth.Identity` from the enqueuing request to the handler | govengers/auth |
@@ -95,7 +107,7 @@ The tables come from `postgresadapter.MigrationV1` and `MigrationV2`, which you 
 - At least once. A handler may run again after a lost lease or a crash; make its effects idempotent (an idempotency key for external calls, check-then-act in a transaction for internal ones).
 - No ordering across jobs. Workers on several replicas run jobs concurrently; carry a version or timestamp in what you write if order matters.
 - Jobs stay inside one service and its database. Another service is reached through its API, called from a job with an idempotency key.
-- The queue polls (default every second per queue). It is built for business work, not for sub-second dispatch or thousands of jobs per second.
+- Without the wake on enqueue an idle queue polls every second; with it a job starts within milliseconds of its commit. Either way it is built for business work, not for thousands of jobs per second: a notifying commit holds PostgreSQL's cluster-wide notification lock through its WAL flush, so notifying commits run one after the other (several hundred to a thousand per second).
 
 ## Documentation
 

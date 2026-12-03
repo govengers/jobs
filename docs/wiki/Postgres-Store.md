@@ -6,8 +6,13 @@
 jobStore, err := postgresadapter.New(&postgresadapter.Options{
     Pool:        pool,                                       // its search_path reaches the tables
     Propagators: []jobs.Propagator{authadapter.Identity()},  // inject at enqueue
+    Notify:      true,                                       // wake the workers (optional, J63)
 })
 ```
+
+`Notify` sends `pg_notify('govengers_jobs', <queue>)` with every write that leaves a job pending, inside that write's statement and transaction; `postgresadapter.Listener` is the worker's side ([Worker](Worker.md#wake-on-enqueue)). It needs no schema change. Two costs keep it opt-in. PostgreSQL holds one cluster-wide notification lock from the start of a notifying commit through its WAL flush, so the notifying commits of every database of the cluster (livewire's triggers included) run one after the other: about one per flush latency, several hundred to a thousand per second on disks that flush in 1 to 2 ms, however many connections enqueue (a review measured 32 enqueuers with fsync off at 58k commits per second with `Notify` against 112k without). And a transaction that notified cannot be prepared for two-phase commit.
+
+Notifications wait in PostgreSQL's notification queue (8 GB by default) until every listening session of the cluster has read them, those of other applications and databases included. Any session that LISTENs and then idles inside an open transaction pins the queue; once it is full, every notifying commit fails with SQLSTATE 54000 ("too many notifications in the NOTIFY queue"), and with it the enqueuing transaction. Watch `SELECT pg_notification_queue_usage()` (PostgreSQL also logs a warning from half full on, with the blocking process) and end that session with `pg_terminate_backend(pid)`; the queue drains at once. `postgresadapter.Listener` reads continuously and never opens a transaction.
 
 ## Schema
 

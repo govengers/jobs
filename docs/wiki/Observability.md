@@ -29,7 +29,9 @@ worker, err := jobs.NewWorker(&jobs.WorkerOptions{..., Observer: jobMetrics})
 |--------|--------|
 | `<ns>_jobs_attempts_total` | queue, kind, result (`completed`, `retried`, `snoozed`, `dead`, `cancelled`, `released`, `lease_lost`, `fenced`, `finish_failed`) |
 | `<ns>_jobs_attempt_duration_seconds` | queue, kind |
-| `<ns>_jobs_operations_total` | operation (`claim`, `extend_leases`, `finish`, `progress`, `rescue`, `sweep`, `schedules`), outcome |
+| `<ns>_jobs_operations_total` | operation (`claim`, `extend_leases`, `finish`, `progress`, `rescue`, `sweep`, `schedules`, `listen`, `next_run`), outcome |
+| `<ns>_jobs_wakes_total` | queue, wake (`start`, `notification`, `resync`, `timer`, `poll`, `slot`, `backlog`): claims of a running worker by what woke the queue |
+| `<ns>_jobs_claimed_total` | queue, wake: the jobs those claims found |
 | `<ns>_jobs_operation_duration_seconds` | operation |
 | `<ns>_jobs_pending`, `_scheduled`, `_running`, `_oldest_pending_age_seconds` | queue |
 | `<ns>_jobs_depth_errors_total` | |
@@ -44,6 +46,13 @@ sum by (queue) (rate(billing_jobs_attempts_total{result="dead"}[15m])) > 0  # jo
 ```
 
 A failed depth query skips the gauges and counts `depth_errors_total`; the rest of the scrape still works.
+
+With the [wake on enqueue](Worker.md#wake-on-enqueue) the notifications should find the work and the safety poll only confirm an empty queue. `listen` counts the listener's (re)connects (success) and lost or refused connections (failure).
+
+```promql
+sum by (queue) (rate(billing_jobs_claimed_total{wake="poll"}[1h])) > 0        # jobs that no notification announced
+sum(rate(billing_jobs_operations_total{operation="listen",outcome="failure"}[15m])) > 0  # the listener loses its connection
+```
 
 ## Tracing
 

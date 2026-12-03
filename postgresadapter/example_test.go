@@ -49,3 +49,36 @@ func ExampleStore_Enqueue() {
 	}
 	fmt.Println(len(ids))
 }
+
+// The wake on enqueue (J63): the store notifies at commit, the worker's Listener wakes the
+// queue, so a job starts within milliseconds instead of at the next poll. The listener needs a
+// session of its own, not PgBouncer in transaction mode. The example only compiles.
+func ExampleNewListener() {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, "postgres://pgbouncer/billing") // any pool for the enqueues
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer pool.Close()
+	jobStore, err := postgresadapter.New(&postgresadapter.Options{Pool: pool, Notify: true})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{DSN: "postgres://postgres-direct/billing"})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
+		Store:    jobStore,
+		Queues:   map[string]jobs.QueueOptions{"billing": {Concurrency: 2}}, // PollInterval: DefaultWakePollInterval
+		WakeFeed: listener,
+	})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	_ = worker // jobs.Handle, then worker.Run(ctx)
+}

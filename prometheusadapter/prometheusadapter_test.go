@@ -116,6 +116,39 @@ func histogram(t *testing.T, registry *prometheus.Registry, name string, labels 
 	return nil
 }
 
+// J63: the claims of a running worker count by wake, so an operator sees whether notifications
+// or the safety poll find the jobs.
+func TestClaimsCountByWake(t *testing.T) {
+	metrics, registry := newMetrics(t, &prometheusadapter.Options{})
+
+	metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationClaim, Queue: "mail", Count: 3, Wake: jobs.WakeNotification})
+	metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationClaim, Queue: "mail", Count: 1, Wake: jobs.WakeNotification})
+	metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationClaim, Queue: "mail", Wake: jobs.WakePoll})
+	metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationClaim, Queue: "mail", Count: 2, Wake: jobs.WakeTimer})
+	metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationClaim, Queue: "mail", Count: 5}) // RunDue: no wake
+	metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationListen, Err: errors.New("connection reset")})
+	require.NotPanics(t, func() {
+		metrics.OperationFinished(&jobs.Operation{Name: jobs.OperationClaim, Queue: "\xff", Count: 1, Wake: jobs.WakePoll})
+	})
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP billing_jobs_claimed_total Jobs claimed by queue and what woke the queue.
+# TYPE billing_jobs_claimed_total counter
+billing_jobs_claimed_total{queue="mail",wake="notification"} 4
+billing_jobs_claimed_total{queue="mail",wake="poll"} 0
+billing_jobs_claimed_total{queue="mail",wake="timer"} 2
+# HELP billing_jobs_operations_total Store operations of the job worker by operation and outcome.
+# TYPE billing_jobs_operations_total counter
+billing_jobs_operations_total{operation="claim",outcome="success"} 6
+billing_jobs_operations_total{operation="listen",outcome="failure"} 1
+# HELP billing_jobs_wakes_total Claims of the job worker by queue and what woke the queue.
+# TYPE billing_jobs_wakes_total counter
+billing_jobs_wakes_total{queue="mail",wake="notification"} 2
+billing_jobs_wakes_total{queue="mail",wake="poll"} 1
+billing_jobs_wakes_total{queue="mail",wake="timer"} 1
+`), "billing_jobs_claimed_total", "billing_jobs_operations_total", "billing_jobs_wakes_total"))
+}
+
 func TestAttemptWithAnInvalidLabelIsDroppedInsteadOfPanicking(t *testing.T) {
 	metrics, registry := newMetrics(t, &prometheusadapter.Options{})
 

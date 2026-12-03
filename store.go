@@ -33,6 +33,20 @@ type Store interface {
 	// errors name the schedule. It calls the schedule's Next once and returns a panic of Next as
 	// the schedule's error.
 	EnqueueDueSchedule(ctx context.Context, schedule Schedule) (bool, error)
+	// NextRun reports, in the database's time, whether a pending job of queue is due already
+	// and how long until the earliest pending job whose run time is still in the future. A
+	// worker with a WakeFeed arms its timer with it after a claim that left slots free (J63).
+	NextRun(ctx context.Context, queue string) (NextRun, error)
+}
+
+// NextRun is what Store.NextRun reports about the pending jobs of a queue.
+type NextRun struct {
+	// Due is true when a pending job's run time has come: the claim before ran an instant
+	// before it, or another transaction holds its row.
+	Due bool
+	// Scheduled is true when a pending job has a run time in the future, Until from now.
+	Scheduled bool
+	Until     time.Duration
 }
 
 // ClaimRequest asks the store for runnable jobs of one queue.
