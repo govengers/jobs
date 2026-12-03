@@ -215,6 +215,34 @@ func TestAScheduledJobStartsAtItsTimeByTheTimer(t *testing.T) {
 	require.Equal(t, []jobs.Wake{jobs.WakeTimer}, harness.observer.wakesThatFound("mail"))
 }
 
+// Review round 2: a due job whose row another transaction holds keeps the queue retrying, and
+// that retry must not delay a job scheduled beside it: the scheduled job starts at its time.
+func TestAHeldDueRowDoesNotDelayAScheduledJob(t *testing.T) {
+	harness := newWakeHarness(t)
+	ctx := context.Background()
+	held := harness.enqueue(ctx, mailKind(nil).New(mailPayload{Recipient: "held"}, nil))
+	holder, err := harness.pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = holder.Exec(ctx, "SELECT id FROM govengers_jobs WHERE id = $1 FOR UPDATE", held)
+	require.NoError(t, err)
+	worker := harness.worker(&jobs.WorkerOptions{Queues: wokenQueues("mail"), WakeFeed: listener(t, harness.pool)})
+	started := make(chan time.Time, 2)
+	require.NoError(t, jobs.Handle(worker, mailKind(nil), signalStart(started)))
+	stop := harness.run(worker)
+	t.Cleanup(func() { stop(); _ = holder.Rollback(ctx) }) // runs before the harness closes the pool
+	harness.awaitWake("mail", jobs.WakeResync)
+
+	id := harness.enqueue(ctx, mailKind(nil).New(mailPayload{Recipient: "scheduled"}, &jobs.EnqueueOptions{RunAt: time.Now().Add(300 * time.Millisecond)}))
+	receive(t, started, "start of the scheduled job")
+
+	record := harness.eventuallyStatus(id, jobs.StatusCompleted)
+	require.NotNil(t, record.StartedAt)
+	late := record.StartedAt.Sub(record.RunAt)
+	require.GreaterOrEqual(t, late, time.Duration(0))
+	require.Less(t, late, 100*time.Millisecond, "the overdue retry pushed the scheduled job back")
+	require.Equal(t, jobs.StatusPending, harness.record(held).Status, "the held job stays where it is")
+}
+
 // J63: every worker is woken by every notification; SKIP LOCKED still gives each job to one.
 func TestTwoWokenWorkersRunEachJobOnce(t *testing.T) {
 	harness := newWakeHarness(t)

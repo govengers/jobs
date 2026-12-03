@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -169,43 +171,68 @@ func TestNotifyWorksInTheSchemaOfTheSearchPath(t *testing.T) {
 	require.Equal(t, []string{"mail"}, listener.until())
 }
 
-func TestUntilNextRunIsTheEarliestFutureRun(t *testing.T) {
+func TestNextRunReportsDueAndTheEarliestFutureRunApart(t *testing.T) {
 	store, pool := newStore(t)
 	ctx := context.Background()
 
-	_, found, err := store.UntilNextRun(ctx, "mail")
+	next, err := store.NextRun(ctx, "mail")
 	require.NoError(t, err)
-	require.False(t, found)
+	require.Equal(t, jobs.NextRun{}, next)
 
 	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(2 * time.Hour)})
 	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(time.Hour)})
-	until, found, err := store.UntilNextRun(ctx, "mail")
+	next, err = store.NextRun(ctx, "mail")
 	require.NoError(t, err)
-	require.True(t, found)
-	require.InDelta(t, time.Hour.Seconds(), until.Seconds(), 5)
+	require.False(t, next.Due)
+	require.True(t, next.Scheduled)
+	require.InDelta(t, time.Hour.Seconds(), next.Until.Seconds(), 5)
 
-	enqueue(t, store, pool, nil) // due now: the worker must claim again, not wait (review round 1, finding 2)
-	until, found, err = store.UntilNextRun(ctx, "mail")
+	// A due job (review round 1, finding 2) is reported beside the future run, not instead of it
+	// (review round 2).
+	enqueue(t, store, pool, nil)
+	next, err = store.NextRun(ctx, "mail")
 	require.NoError(t, err)
-	require.True(t, found)
-	require.LessOrEqual(t, until, time.Duration(0))
+	require.True(t, next.Due)
+	require.True(t, next.Scheduled)
+	require.InDelta(t, time.Hour.Seconds(), next.Until.Seconds(), 5)
 
-	_, found, err = store.UntilNextRun(ctx, "reports")
+	next, err = store.NextRun(ctx, "reports")
 	require.NoError(t, err)
-	require.False(t, found, "another queue")
+	require.Equal(t, jobs.NextRun{}, next, "another queue")
 }
 
 // Review round 1, finding 3: a run time beyond a Duration's 292 years saturates instead of
 // overflowing into a negative delay, which would make the queue claim without pause.
-func TestUntilNextRunSaturatesARunTimeCenturiesAway(t *testing.T) {
+func TestNextRunSaturatesARunTimeCenturiesAway(t *testing.T) {
 	store, pool := newStore(t)
 	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().AddDate(400, 0, 0)})
 
-	until, found, err := store.UntilNextRun(context.Background(), "mail")
+	next, err := store.NextRun(context.Background(), "mail")
 
 	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, time.Duration(math.MaxInt64), until)
+	require.True(t, next.Scheduled)
+	require.Equal(t, time.Duration(math.MaxInt64), next.Until)
+}
+
+// Review round 2: the exact boundaries of the saturation.
+func TestSaturatedMicrosecondsBoundaries(t *testing.T) {
+	const limit = math.MaxInt64 / int64(time.Microsecond)
+	for name, test := range map[string]struct {
+		microseconds int64
+		want         time.Duration
+	}{
+		"zero":               {0, 0},
+		"the largest exact":  {limit, time.Duration(limit) * time.Microsecond},
+		"one above":          {limit + 1, math.MaxInt64},
+		"the largest int64":  {math.MaxInt64, math.MaxInt64},
+		"the smallest exact": {-limit, time.Duration(-limit) * time.Microsecond},
+		"one below":          {-limit - 1, math.MinInt64},
+		"the smallest int64": {math.MinInt64, math.MinInt64},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, test.want, postgresadapter.SaturatedMicroseconds(test.microseconds))
+		})
+	}
 }
 
 // Review round 1, finding 1: a DSN that does not parse is refused without quoting it: pgx's
@@ -344,4 +371,104 @@ func TestTheListenerRetriesAFailedConnect(t *testing.T) {
 	require.ErrorIs(t, <-returned, context.Canceled)
 	require.Len(t, events.errors, 1)
 	require.ErrorContains(t, events.errors[0], "connection refused")
+}
+
+// stallingConn passes everything through until stall; then it lets allowed more writes pass and
+// blocks every later one until a deadline in the past is set, the way pgx aborts an operation
+// whose context ended: a server that stopped reading.
+type stallingConn struct {
+	net.Conn
+	mutex    sync.Mutex
+	stalled  bool
+	allowed  int
+	released chan struct{}
+	blocked  chan struct{} // closed when a write blocks
+}
+
+func (c *stallingConn) stall(allowed int) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.stalled, c.allowed = true, allowed
+}
+
+func (c *stallingConn) Write(bytes []byte) (int, error) {
+	c.mutex.Lock()
+	block := c.stalled && c.allowed == 0
+	if c.stalled && c.allowed > 0 {
+		c.allowed--
+	}
+	c.mutex.Unlock()
+	if !block {
+		return c.Conn.Write(bytes)
+	}
+	select {
+	case <-c.blocked:
+	default:
+		close(c.blocked)
+	}
+	<-c.released
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (c *stallingConn) SetDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && deadline.Before(time.Now()) {
+		select {
+		case <-c.released:
+		default:
+			close(c.released)
+		}
+	}
+	return c.Conn.SetDeadline(deadline)
+}
+
+// Review round 2: when LISTEN fails, the connection is closed within the close timeout even
+// when the server no longer reads, so the listener goes on to its next connect (and a shutdown
+// is not held up).
+func TestTheCloseAfterAFailedListenIsBounded(t *testing.T) {
+	_, pool := newStore(t)
+	stalling := make(chan *stallingConn, 1)
+	connect := func(ctx context.Context) (*pgx.Conn, error) {
+		configuration := pool.Config().ConnConfig.Copy()
+		configuration.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+			connection, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			wrapped := &stallingConn{Conn: connection, released: make(chan struct{}), blocked: make(chan struct{})}
+			stalling <- wrapped
+			return wrapped, nil
+		}
+		connection, err := pgx.ConnectConfig(ctx, configuration)
+		if err != nil {
+			return nil, err
+		}
+		// An aborted transaction makes LISTEN fail on a healthy connection; after its one write
+		// the server stops reading.
+		_, _ = connection.Exec(ctx, "BEGIN")
+		_, _ = connection.Exec(ctx, "SELECT 1 / 0")
+		(<-stalling).stall(1)
+		return connection, nil
+	}
+	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{Connect: connect, RetryInterval: time.Hour})
+	require.NoError(t, err)
+	postgresadapter.SetCloseTimeout(listener, 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failures := make(chan error, 1)
+	returned := make(chan error, 1)
+	go func() {
+		returned <- listener.Run(ctx, &jobs.WakeReceiver{
+			Wake:   func(string) {},
+			Resync: func() {},
+			Failed: func(err error) { failures <- err; cancel() },
+		})
+	}()
+
+	select {
+	case err := <-failures:
+		require.ErrorContains(t, err, "listen on "+postgresadapter.WakeChannel)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the close after the failed LISTEN did not end")
+	}
+	require.ErrorIs(t, <-returned, context.Canceled)
 }

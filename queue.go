@@ -148,43 +148,47 @@ func (r *queueRunner) nextWait(ctx context.Context, cycle claimed) (time.Duratio
 	return r.options.PollInterval, WakePoll
 }
 
-// timerWait arms the timer for the earliest pending job after a claim that left slots free. A
-// job that is due already (the claim ran an instant before its run time, or another transaction
-// holds its row) is tried again soon, after overdueRetry doubling per cycle up to
-// failedClaimRetry; a job in the future at its run time; the PollInterval bounds both.
+// timerWait arms the timer after a claim that left slots free, for the earliest of three
+// deadlines: the PollInterval; the earliest job scheduled in the future, at its run time; and,
+// when a job is due already (the claim ran an instant before its run time, or another
+// transaction holds its row), another try after overdueRetry, doubling with every such cycle in
+// a row up to failedClaimRetry. The overdue retry never pushes a scheduled job's deadline back.
 func (r *queueRunner) timerWait(ctx context.Context) (time.Duration, Wake) {
-	until, found := r.untilNextRun(ctx)
-	switch {
-	case !found:
+	delay, wake := r.options.PollInterval, WakePoll
+	next := r.readNextRun(ctx)
+	if next.Scheduled && next.Until < delay {
+		delay, wake = max(next.Until, 0), WakeTimer
+	}
+	if !next.Due {
 		r.overdue = 0
-		return r.options.PollInterval, WakePoll
-	case until <= 0:
-		delay := min(overdueRetry<<min(r.overdue, maximumOverdueDoublings), failedClaimRetry, r.options.PollInterval)
-		r.overdue++
-		return delay, WakeTimer
+		return delay, wake
 	}
-	r.overdue = 0
-	if until < r.options.PollInterval {
-		return until, WakeTimer
+	retry := min(overdueRetry<<min(r.overdue, maximumOverdueDoublings), failedClaimRetry)
+	r.overdue++
+	if retry < delay {
+		return retry, WakeTimer
 	}
-	return r.options.PollInterval, WakePoll
+	return delay, wake
 }
 
-// untilNextRun reads when the earliest scheduled job of the queue is due; a failed read leaves
-// the queue on its PollInterval.
-func (r *queueRunner) untilNextRun(ctx context.Context) (time.Duration, bool) {
+// readNextRun reads the queue's next run; a failed read reports nothing, which leaves the
+// queue on its PollInterval.
+func (r *queueRunner) readNextRun(ctx context.Context) NextRun {
 	operationContext, cancel := detached(ctx)
 	defer cancel()
 	started := time.Now()
-	until, found, err := r.store.UntilNextRun(operationContext, r.queue)
+	next, err := r.store.NextRun(operationContext, r.queue)
 	count := 0
-	if found && err == nil {
+	if err == nil && (next.Due || next.Scheduled) {
 		count = 1
 	}
 	r.observer.operationFinished(&Operation{
 		Name: OperationNextRun, Queue: r.queue, Count: count, Duration: time.Since(started), Err: err,
 	})
-	return until, count == 1
+	if err != nil {
+		return NextRun{}
+	}
+	return next
 }
 
 // claimAndStart claims up to the free slots and starts the claimed jobs.

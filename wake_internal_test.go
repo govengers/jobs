@@ -12,13 +12,17 @@ import (
 )
 
 // idleStore is a Store with no jobs: claims find nothing, the maintenance does nothing. A test
-// may hold every claim at gate and give the time until the next run.
+// may hold every claim at gate and give the next runs: nextRun hands out one read each (a
+// positive duration a scheduled job, zero or less a due one); without them a held due row
+// (due) and a scheduled job at deadline answer every read.
 type idleStore struct {
-	mutex   sync.Mutex
-	gate    chan struct{} // when set, every claim waits until it is closed
-	nextRun []time.Duration
-	failing bool // claims fail
-	reads   int  // UntilNextRun calls
+	mutex    sync.Mutex
+	gate     chan struct{} // when set, every claim waits until it is closed
+	nextRun  []time.Duration
+	due      bool
+	deadline time.Time
+	failing  bool // claims fail
+	reads    int  // NextRun calls
 }
 
 func (s *idleStore) Claim(context.Context, *ClaimRequest) ([]*Claim, error) {
@@ -34,16 +38,23 @@ func (s *idleStore) Claim(context.Context, *ClaimRequest) ([]*Claim, error) {
 	return nil, nil
 }
 
-func (s *idleStore) UntilNextRun(context.Context, string) (time.Duration, bool, error) {
+func (s *idleStore) NextRun(context.Context, string) (NextRun, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.reads++
-	if len(s.nextRun) == 0 {
-		return 0, false, nil
+	if len(s.nextRun) > 0 {
+		until := s.nextRun[0]
+		s.nextRun = s.nextRun[1:]
+		if until <= 0 {
+			return NextRun{Due: true}, nil
+		}
+		return NextRun{Scheduled: true, Until: until}, nil
 	}
-	next := s.nextRun[0]
-	s.nextRun = s.nextRun[1:]
-	return next, true, nil
+	next := NextRun{Due: s.due}
+	if until := time.Until(s.deadline); until > 0 {
+		next.Scheduled, next.Until = true, until
+	}
+	return next, nil
 }
 
 func (s *idleStore) hold() {
@@ -333,6 +344,34 @@ func TestADueJobThatStaysLockedBacksOff(t *testing.T) {
 		}
 		require.Equal(t, milliseconds(10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000), gaps)
 	})
+}
+
+// Review round 2: a row another transaction holds keeps the queue overdue, and its growing
+// retry must not push back the deadline of a job scheduled beside it: the scheduled job is
+// claimed at its run time.
+func TestAHeldDueRowDoesNotPushBackTheTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		store := &idleStore{due: true, deadline: started.Add(700 * time.Millisecond)}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		<-feed.receivers
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		require.Contains(t, recorder.times("mail"), 700*time.Millisecond, "the scheduled job's deadline")
+		require.Equal(t, []time.Duration{0, 10, 30, 70, 150, 310, 630, 700}, milliseconds(recorder.times("mail")[:8]))
+	})
+}
+
+// milliseconds truncates durations to whole milliseconds, as numbers of them.
+func milliseconds(durations []time.Duration) []time.Duration {
+	truncated := make([]time.Duration, 0, len(durations))
+	for _, duration := range durations {
+		truncated = append(truncated, duration/time.Millisecond)
+	}
+	return truncated
 }
 
 func TestThePollIntervalDefaultsToTheSafetyIntervalWithAWakeFeed(t *testing.T) {

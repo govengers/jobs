@@ -36,24 +36,27 @@ func wakeCondition(notify, alias string) string {
     ELSE true END`
 }
 
-// untilNextRun is the time until the earliest run of a pending job of a queue in microseconds,
-// zero or negative when one is due already, NULL without one; the claim index (queue, run_at)
-// WHERE status = 'pending' answers it.
-const untilNextRun = `
-SELECT (EXTRACT(EPOCH FROM min(run_at) - now()) * 1000000)::bigint
-FROM govengers_jobs
-WHERE queue = $1 AND status = 'pending'`
+// selectNextRun reads whether a pending job of a queue is due and the microseconds until its earliest
+// future run, NULL without one. Both are the first row of a range of the claim index (queue,
+// run_at) WHERE status = 'pending', so a long backlog costs nothing.
+const selectNextRun = `
+SELECT
+    EXISTS (SELECT 1 FROM govengers_jobs WHERE queue = $1 AND status = 'pending' AND run_at <= now()),
+    (SELECT (EXTRACT(EPOCH FROM min(run_at) - now()) * 1000000)::bigint
+     FROM govengers_jobs WHERE queue = $1 AND status = 'pending' AND run_at > now())`
 
-// UntilNextRun implements jobs.Store.
-func (s *Store) UntilNextRun(ctx context.Context, queue string) (time.Duration, bool, error) {
+// NextRun implements jobs.Store.
+func (s *Store) NextRun(ctx context.Context, queue string) (jobs.NextRun, error) {
+	var due bool
 	var microseconds *int64
-	if err := s.pool.QueryRow(ctx, untilNextRun, queue).Scan(&microseconds); err != nil {
-		return 0, false, wrapDriverError(err, "read the next run of queue %s", queue)
+	if err := s.pool.QueryRow(ctx, selectNextRun, queue).Scan(&due, &microseconds); err != nil {
+		return jobs.NextRun{}, wrapDriverError(err, "read the next run of queue %s", queue)
 	}
-	if microseconds == nil {
-		return 0, false, nil
+	next := jobs.NextRun{Due: due}
+	if microseconds != nil {
+		next.Scheduled, next.Until = true, saturatedMicroseconds(*microseconds)
 	}
-	return saturatedMicroseconds(*microseconds), true, nil
+	return next, nil
 }
 
 // saturatedMicroseconds converts to a Duration, which holds about 292 years: a run time further
@@ -98,7 +101,8 @@ const (
 // backoff and resyncs after every successful LISTEN, the first one included. Give it to
 // jobs.WorkerOptions.WakeFeed; the worker runs it. Run it once at a time.
 type Listener struct {
-	options ListenerOptions
+	options      ListenerOptions
+	closeTimeout time.Duration
 }
 
 // NewListener validates and copies options; it opens no connection.
@@ -124,7 +128,7 @@ func NewListener(options *ListenerOptions) (*Listener, error) {
 	}
 	resolved.RetryInterval = orDefault(resolved.RetryInterval, defaultRetryInterval)
 	resolved.PingInterval = orDefault(resolved.PingInterval, defaultPingInterval)
-	return &Listener{options: resolved}, nil
+	return &Listener{options: resolved, closeTimeout: closeTimeout}, nil
 }
 
 // Run implements jobs.WakeFeed: it listens until ctx ends and returns ctx's error then. A lost
@@ -161,11 +165,7 @@ func (l *Listener) listen(ctx context.Context, receiver *jobs.WakeReceiver) (lis
 	if err != nil {
 		return false, err
 	}
-	defer func() {
-		closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
-		defer cancel()
-		_ = connection.Close(closing) // the connection failed or ctx ended; its close error adds nothing
-	}()
+	defer l.close(ctx, connection) // the connection failed or ctx ended
 	receiver.Resync()
 	for {
 		notification, err := l.wait(ctx, connection)
@@ -185,12 +185,19 @@ func (l *Listener) connect(ctx context.Context) (*pgx.Conn, error) {
 		return nil, fmt.Errorf("postgresadapter: connect the wake listener: %v", err) //nolint:errorlint // LIB-010
 	}
 	if _, err := connection.Exec(connecting, "LISTEN "+WakeChannel); err != nil {
-		closing, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
-		_ = connection.Close(closing) // LISTEN failed; that error is the one to report
-		cancelClose()
+		l.close(ctx, connection)                                                      // LISTEN failed; that error is the one to report
 		return nil, fmt.Errorf("postgresadapter: listen on %s: %v", WakeChannel, err) //nolint:errorlint // LIB-010
 	}
 	return connection, nil
+}
+
+// close closes connection within the close timeout, also after ctx ended: a server that stopped
+// reading must not hold up the reconnect or the shutdown. Its error adds nothing to the one that
+// led here.
+func (l *Listener) close(ctx context.Context, connection *pgx.Conn) {
+	closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.closeTimeout)
+	defer cancel()
+	_ = connection.Close(closing)
 }
 
 // wait returns the next notification; a connection silent for PingInterval must answer a
