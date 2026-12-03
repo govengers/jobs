@@ -107,7 +107,7 @@ The notification is sent at commit, so a rolled-back enqueue wakes nobody. A job
 - At least once. A handler may run again after a lost lease or a crash; make its effects idempotent (an idempotency key for external calls, check-then-act in a transaction for internal ones).
 - No ordering across jobs. Workers on several replicas run jobs concurrently; carry a version or timestamp in what you write if order matters.
 - Jobs stay inside one service and its database. Another service is reached through its API, called from a job with an idempotency key.
-- Without the wake on enqueue an idle queue polls every second; with it a job starts within milliseconds of its commit. Either way it is built for business work, not for thousands of jobs per second: a notifying commit takes PostgreSQL's notification lock, which serializes these commits.
+- Without the wake on enqueue an idle queue polls every second; with it a job starts within milliseconds of its commit. Either way it is built for business work, not for thousands of jobs per second: a notifying commit holds PostgreSQL's cluster-wide notification lock through its WAL flush, so notifying commits run one after the other (several hundred to a thousand per second).
 
 ## Documentation
 
