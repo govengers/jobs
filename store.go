@@ -33,6 +33,10 @@ type Store interface {
 	// errors name the schedule. It calls the schedule's Next once and returns a panic of Next as
 	// the schedule's error.
 	EnqueueDueSchedule(ctx context.Context, schedule Schedule) (bool, error)
+	// UntilNextRun returns how long, in the database's time, until the earliest pending job of
+	// queue whose run time is still in the future becomes runnable, and false when there is
+	// none. A worker with a WakeFeed arms its timer with it (J63).
+	UntilNextRun(ctx context.Context, queue string) (time.Duration, bool, error)
 }
 
 // ClaimRequest asks the store for runnable jobs of one queue.

@@ -19,6 +19,9 @@ type runnerDependencies struct {
 	workerName   string
 	drainTimeout time.Duration
 	handlerFor   func(kind string) registeredHandler
+	// timedWakes arms a timer for the earliest scheduled job after every claim that left
+	// slots free; set for a worker with a WakeFeed (J63).
+	timedWakes bool
 }
 
 // queueRunner consumes one queue: it claims at most its free slots, runs every claimed job's
@@ -31,6 +34,8 @@ type queueRunner struct {
 
 	slots    chan struct{} // one element per running job; capacity is the concurrency
 	released chan struct{} // signals a freed slot to the poll loop
+	woken    chan struct{} // signals a notification of the WakeFeed, coalesced to one
+	resynced chan struct{} // signals a (re)connect of the WakeFeed
 	attempts sync.WaitGroup
 
 	mutex sync.Mutex
@@ -54,6 +59,8 @@ func newQueueRunner(dependencies runnerDependencies, queue string, options Queue
 		group:              group,
 		slots:              make(chan struct{}, options.Concurrency),
 		released:           make(chan struct{}, 1),
+		woken:              make(chan struct{}, 1),
+		resynced:           make(chan struct{}, 1),
 		running:            map[Lease]*runningJob{},
 	}
 }
@@ -78,43 +85,102 @@ func (r *queueRunner) run(ctx context.Context) (err error) {
 	return nil
 }
 
+// poll claims whenever something wakes the queue: the timer (the start, a full batch, the
+// earliest scheduled job, the PollInterval), a freed slot or the WakeFeed. Every signal is a
+// buffer of one, so any number of wakes between two claims costs one claim.
 func (r *queueRunner) poll(ctx context.Context) {
 	wait := time.NewTimer(0)
 	defer wait.Stop()
+	timerWake := WakeStart // what the timer stands for when it fires
 	for {
+		var wake Wake
 		select {
 		case <-ctx.Done():
 			return
 		case <-wait.C:
+			wake = timerWake
 		case <-r.released:
+			wake = WakeSlot
+		case <-r.woken:
+			wake = WakeNotification
+		case <-r.resynced:
+			wake = WakeResync
 		}
 		if ctx.Err() != nil {
 			return // select picks any ready case: a ready timer must not start a claim after the cancel (J10)
 		}
-		if r.claimAndStart(ctx) {
-			wait.Reset(0) // a full batch: more jobs may be waiting
-		} else {
-			wait.Reset(r.options.PollInterval)
-		}
+		var delay time.Duration
+		delay, timerWake = r.nextWait(ctx, r.claimAndStart(ctx, wake))
+		wait.Reset(delay)
 	}
 }
 
-// claimAndStart claims up to the free slots and starts the claimed jobs. It reports whether it
-// filled every free slot.
-func (r *queueRunner) claimAndStart(ctx context.Context) bool {
+// claimed is what one claim cycle found.
+type claimed int
+
+const (
+	claimedNothingFree claimed = iota // every slot was busy, nothing was claimed
+	claimedFailed                     // the claim failed
+	claimedSome                       // fewer jobs than free slots: the queue has no more runnable now
+	claimedFull                       // every free slot filled: more jobs may be waiting
+)
+
+// nextWait is how long the queue waits after a claim cycle unless another wake comes first,
+// and what the timer stands for then.
+func (r *queueRunner) nextWait(ctx context.Context, cycle claimed) (time.Duration, Wake) {
+	switch cycle {
+	case claimedFull:
+		return 0, WakeBacklog
+	case claimedFailed:
+		if r.timedWakes {
+			return min(r.options.PollInterval, failedClaimRetry), WakePoll
+		}
+	case claimedSome:
+		if r.timedWakes {
+			if until, ok := r.untilNextRun(ctx); ok && until < r.options.PollInterval {
+				return until, WakeTimer
+			}
+		}
+	case claimedNothingFree: // a freed slot wakes the queue
+	}
+	return r.options.PollInterval, WakePoll
+}
+
+// untilNextRun reads when the earliest scheduled job of the queue is due; a failed read leaves
+// the queue on its PollInterval.
+func (r *queueRunner) untilNextRun(ctx context.Context) (time.Duration, bool) {
+	operationContext, cancel := detached(ctx)
+	defer cancel()
+	started := time.Now()
+	until, found, err := r.store.UntilNextRun(operationContext, r.queue)
+	count := 0
+	if found && err == nil {
+		count = 1
+	}
+	r.observer.operationFinished(&Operation{
+		Name: OperationNextRun, Queue: r.queue, Count: count, Duration: time.Since(started), Err: err,
+	})
+	return max(until, 0), count == 1
+}
+
+// claimAndStart claims up to the free slots and starts the claimed jobs.
+func (r *queueRunner) claimAndStart(ctx context.Context, wake Wake) claimed {
 	free := r.freeSlots()
 	if free == 0 {
-		return false
+		return claimedNothingFree
 	}
 	claimStarted := time.Now()
-	claims, err := r.claim(ctx, free)
+	claims, err := r.claimFor(ctx, free, wake)
 	if err != nil {
-		return false
+		return claimedFailed
 	}
 	for _, claim := range claims {
 		r.start(ctx, claim, claimStarted)
 	}
-	return len(claims) == free
+	if len(claims) == free {
+		return claimedFull
+	}
+	return claimedSome
 }
 
 // freeSlots is how many more jobs this runner may run now. Only the poll loop takes slots, so
@@ -123,7 +189,12 @@ func (r *queueRunner) freeSlots() int {
 	return cap(r.slots) - len(r.slots)
 }
 
+// claim claims for RunDue, which no wake drives.
 func (r *queueRunner) claim(ctx context.Context, limit int) ([]*Claim, error) {
+	return r.claimFor(ctx, limit, "")
+}
+
+func (r *queueRunner) claimFor(ctx context.Context, limit int, wake Wake) ([]*Claim, error) {
 	operationContext, cancel := detached(ctx)
 	defer cancel()
 	started := time.Now()
@@ -131,7 +202,7 @@ func (r *queueRunner) claim(ctx context.Context, limit int) ([]*Claim, error) {
 		Queue: r.queue, Limit: limit, LeaseDuration: r.options.LeaseDuration, Worker: r.workerName,
 	})
 	r.observer.operationFinished(&Operation{
-		Name: OperationClaim, Queue: r.queue, Count: len(claims), Duration: time.Since(started), Err: err,
+		Name: OperationClaim, Queue: r.queue, Count: len(claims), Duration: time.Since(started), Err: err, Wake: wake,
 	})
 	return claims, err
 }
@@ -249,10 +320,7 @@ func (r *queueRunner) forget(claim *Claim) {
 
 func (r *queueRunner) freeSlot() {
 	<-r.slots
-	select {
-	case r.released <- struct{}{}:
-	default: // the poll loop is already signalled
-	}
+	signal(r.released)
 }
 
 // heartbeat extends the leases of the running jobs every Lease/3 and cancels the handlers of

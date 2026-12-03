@@ -11,7 +11,12 @@ import (
 // minimumLeaseDuration keeps the heartbeat interval (Lease/3) meaningful.
 const minimumLeaseDuration = 30 * time.Millisecond
 
-func queuesWithDefaults(queues map[string]QueueOptions) (map[string]QueueOptions, error) {
+// queuesWithDefaults fills the zero options; a worker with a WakeFeed polls less often (J63).
+func queuesWithDefaults(queues map[string]QueueOptions, woken bool) (map[string]QueueOptions, error) {
+	pollInterval := DefaultPollInterval
+	if woken {
+		pollInterval = DefaultWakePollInterval
+	}
 	withDefaults := make(map[string]QueueOptions, len(queues))
 	for name, options := range queues {
 		if name == "" {
@@ -22,7 +27,7 @@ func queuesWithDefaults(queues map[string]QueueOptions) (map[string]QueueOptions
 		}
 		options.Concurrency = orDefault(options.Concurrency, DefaultConcurrency)
 		options.LeaseDuration = orDefault(options.LeaseDuration, DefaultLeaseDuration)
-		options.PollInterval = orDefault(options.PollInterval, DefaultPollInterval)
+		options.PollInterval = orDefault(options.PollInterval, pollInterval)
 		options.ProgressInterval = orDefault(options.ProgressInterval, DefaultProgressInterval)
 		if options.LeaseDuration < minimumLeaseDuration {
 			return nil, fmt.Errorf("jobs: queue %s: lease %s is shorter than %s", name, options.LeaseDuration, minimumLeaseDuration)

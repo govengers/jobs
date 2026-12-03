@@ -1,0 +1,317 @@
+package postgresadapter_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/jobs"
+	"github.com/govengers/jobs/postgresadapter"
+)
+
+const sentinel = "sentinel"
+
+// wakes is a connection that listens on the wake channel, as a Listener does.
+type wakes struct {
+	t          *testing.T
+	pool       *pgxpool.Pool
+	connection *pgx.Conn
+}
+
+func listenForWakes(t *testing.T, pool *pgxpool.Pool) *wakes {
+	t.Helper()
+	ctx := context.Background()
+	connection, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connection.Close(context.Background()) })
+	_, err = connection.Exec(ctx, "LISTEN "+postgresadapter.WakeChannel)
+	require.NoError(t, err)
+	return &wakes{t: t, pool: pool, connection: connection}
+}
+
+// until returns the payloads that arrived before a sentinel the test sends now: notifications
+// arrive in commit order, so the sentinel proves nothing else is on its way.
+func (w *wakes) until() []string {
+	w.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := w.pool.Exec(ctx, "SELECT pg_notify($1, $2)", postgresadapter.WakeChannel, sentinel)
+	require.NoError(w.t, err)
+	payloads := []string{}
+	for {
+		notification, err := w.connection.WaitForNotification(ctx)
+		require.NoError(w.t, err)
+		if notification.Payload == sentinel {
+			return payloads
+		}
+		payloads = append(payloads, notification.Payload)
+	}
+}
+
+func newNotifyingStore(t *testing.T, pool *pgxpool.Pool) *postgresadapter.Store {
+	t.Helper()
+	store, err := postgresadapter.New(&postgresadapter.Options{Pool: pool, Notify: true})
+	require.NoError(t, err)
+	return store
+}
+
+// J63: the notification of an enqueue is part of the caller's transaction: delivered at
+// commit, once per queue however many jobs the transaction enqueued, never after a rollback.
+func TestNotifyWakesTheQueueWhenTheEnqueueCommits(t *testing.T) {
+	_, pool := newStore(t)
+	store := newNotifyingStore(t, pool)
+	listener := listenForWakes(t, pool)
+	ctx := context.Background()
+
+	transaction, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = store.Enqueue(ctx, transaction, mailKind.New(mailPayload{}, nil), mailKind.New(mailPayload{}, nil), mailKind.New(mailPayload{}, nil))
+	require.NoError(t, err)
+	require.Empty(t, listener.until(), "nothing before the commit")
+	require.NoError(t, transaction.Commit(ctx))
+	require.Equal(t, []string{"mail"}, listener.until(), "one notification for the transaction's jobs of one queue")
+
+	transaction, err = pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = store.Enqueue(ctx, transaction, mailKind.New(mailPayload{}, nil))
+	require.NoError(t, err)
+	require.NoError(t, transaction.Rollback(ctx))
+	require.Empty(t, listener.until(), "a rolled-back enqueue wakes nobody")
+}
+
+// J63: every write of the store that makes a job pending notifies its queue, a scheduled one
+// too (the worker reads its run time for its timer); nothing else does.
+func TestEveryWriteThatMakesAJobPendingNotifies(t *testing.T) {
+	_, pool := newStore(t)
+	store := newNotifyingStore(t, pool)
+	listener := listenForWakes(t, pool)
+	ctx := context.Background()
+
+	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(time.Hour)})
+	require.Equal(t, []string{"mail"}, listener.until(), "a scheduled enqueue")
+
+	enqueue(t, store, pool, &jobs.EnqueueOptions{UniqueKey: "digest"})
+	require.Equal(t, []string{"mail"}, listener.until())
+	enqueue(t, store, pool, &jobs.EnqueueOptions{UniqueKey: "digest"})
+	require.Empty(t, listener.until(), "a coalesced enqueue inserts nothing")
+
+	claim := claimOne(t, store, lease)
+	require.Empty(t, listener.until(), "a claim")
+	_, err := store.Finish(ctx, &jobs.Finish{Lease: claim.Lease, Status: jobs.StatusPending})
+	require.NoError(t, err)
+	require.Equal(t, []string{"mail"}, listener.until(), "a retry, a snooze or a release")
+
+	claim = claimOne(t, store, lease)
+	_, err = store.Finish(ctx, &jobs.Finish{Lease: claim.Lease, Status: jobs.StatusDead})
+	require.NoError(t, err)
+	require.Empty(t, listener.until(), "a dead job")
+
+	require.NoError(t, store.Retry(ctx, claim.Lease.JobID))
+	require.Equal(t, []string{"mail"}, listener.until(), "an admin retry")
+
+	claimOne(t, store, time.Microsecond)
+	rescued, err := store.Rescue(ctx, 10)
+	require.NoError(t, err)
+	require.Equal(t, 1, rescued)
+	require.Equal(t, []string{"mail"}, listener.until(), "a rescue")
+
+	require.NoError(t, store.Cancel(ctx, claim.Lease.JobID))
+	require.Empty(t, listener.until(), "a cancel")
+}
+
+// J63: Options.Notify is off by default, and a store without it sends nothing.
+func TestAStoreWithoutNotifySendsNothing(t *testing.T) {
+	store, pool := newStore(t)
+	listener := listenForWakes(t, pool)
+	ctx := context.Background()
+
+	enqueue(t, store, pool, nil)
+	claim := claimOne(t, store, lease)
+	_, err := store.Finish(ctx, &jobs.Finish{Lease: claim.Lease, Status: jobs.StatusDead})
+	require.NoError(t, err)
+	require.NoError(t, store.Retry(ctx, claim.Lease.JobID))
+	claimOne(t, store, time.Microsecond)
+	_, err = store.Rescue(ctx, 10)
+	require.NoError(t, err)
+
+	require.Empty(t, listener.until())
+}
+
+// J63: a queue name too long for a payload wakes every queue instead of failing the enqueue.
+func TestALongQueueNameWakesEveryQueue(t *testing.T) {
+	_, pool := newStore(t)
+	store := newNotifyingStore(t, pool)
+	listener := listenForWakes(t, pool)
+	long := jobs.NewKind[mailPayload]("mail.long", &jobs.KindOptions{Queue: strings.Repeat("q", 9000)})
+
+	_, err := store.Enqueue(context.Background(), pool, long.New(mailPayload{}, nil))
+
+	require.NoError(t, err)
+	require.Equal(t, []string{""}, listener.until())
+}
+
+// J63: the notification works for tables in another schema; the channel is the database's.
+func TestNotifyWorksInTheSchemaOfTheSearchPath(t *testing.T) {
+	pool := poolInSchema(t)
+	store := newNotifyingStore(t, pool)
+	listener := listenForWakes(t, pool)
+
+	enqueue(t, store, pool, nil)
+
+	require.Equal(t, []string{"mail"}, listener.until())
+}
+
+func TestUntilNextRunIsTheEarliestFutureRun(t *testing.T) {
+	store, pool := newStore(t)
+	ctx := context.Background()
+
+	_, found, err := store.UntilNextRun(ctx, "mail")
+	require.NoError(t, err)
+	require.False(t, found)
+
+	enqueue(t, store, pool, nil) // runnable now: not a future run
+	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(2 * time.Hour)})
+	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(time.Hour)})
+	until, found, err := store.UntilNextRun(ctx, "mail")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.InDelta(t, time.Hour.Seconds(), until.Seconds(), 5)
+
+	_, found, err = store.UntilNextRun(ctx, "reports")
+	require.NoError(t, err)
+	require.False(t, found, "another queue")
+}
+
+func TestNewListenerValidatesOptions(t *testing.T) {
+	connect := func(context.Context) (*pgx.Conn, error) { return nil, errors.New("unused") }
+	for name, options := range map[string]*postgresadapter.ListenerOptions{
+		"nil":             nil,
+		"neither":         {},
+		"both":            {DSN: "postgres://localhost/jobs", Connect: connect},
+		"negative retry":  {Connect: connect, RetryInterval: -time.Second},
+		"negative ping":   {Connect: connect, PingInterval: -time.Second},
+		"unparseable DSN": {DSN: "postgres://%zz"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			listener, err := postgresadapter.NewListener(options)
+
+			require.Error(t, err)
+			require.Nil(t, listener)
+		})
+	}
+}
+
+func TestListenerRunNeedsACompleteReceiver(t *testing.T) {
+	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{DSN: "postgres://localhost/jobs"})
+	require.NoError(t, err)
+
+	require.Error(t, listener.Run(context.Background(), nil))
+	require.Error(t, listener.Run(context.Background(), &jobs.WakeReceiver{Wake: func(string) {}}))
+}
+
+// feedEvents records what a Listener delivers.
+type feedEvents struct {
+	mutex   sync.Mutex
+	wakes   []string
+	resyncs int
+	errors  []error
+	changed chan struct{}
+}
+
+func (e *feedEvents) receiver() *jobs.WakeReceiver {
+	record := func(change func()) {
+		e.mutex.Lock()
+		change()
+		e.mutex.Unlock()
+		select {
+		case e.changed <- struct{}{}:
+		default:
+		}
+	}
+	return &jobs.WakeReceiver{
+		Wake:   func(queue string) { record(func() { e.wakes = append(e.wakes, queue) }) },
+		Resync: func() { record(func() { e.resyncs++ }) },
+		Failed: func(err error) { record(func() { e.errors = append(e.errors, err) }) },
+	}
+}
+
+func (e *feedEvents) await(t *testing.T, done func(e *feedEvents) bool) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		e.mutex.Lock()
+		finished := done(e)
+		e.mutex.Unlock()
+		if finished {
+			return
+		}
+		select {
+		case <-e.changed:
+		case <-deadline:
+			t.Fatal("the listener never got there")
+		}
+	}
+}
+
+// J63: the Listener resyncs on its first LISTEN, delivers the queue of every notification, and
+// after its connection was killed reports the failure, reconnects and resyncs again.
+func TestTheListenerWakesReconnectsAndResyncs(t *testing.T) {
+	store, pool := newStore(t)
+	notifying := newNotifyingStore(t, pool)
+	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{DSN: pool.Config().ConnString(), RetryInterval: 10 * time.Millisecond})
+	require.NoError(t, err)
+	events := &feedEvents{changed: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	go func() { returned <- listener.Run(ctx, events.receiver()) }()
+	defer func() {
+		cancel()
+		require.ErrorIs(t, <-returned, context.Canceled)
+	}()
+	events.await(t, func(e *feedEvents) bool { return e.resyncs == 1 })
+
+	enqueue(t, notifying, pool, nil)
+	enqueue(t, store, pool, nil) // no notification
+	events.await(t, func(e *feedEvents) bool { return len(e.wakes) == 1 })
+	_, err = pool.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1", "LISTEN "+postgresadapter.WakeChannel)
+	require.NoError(t, err)
+	events.await(t, func(e *feedEvents) bool { return e.resyncs == 2 })
+
+	events.mutex.Lock()
+	defer events.mutex.Unlock()
+	require.Equal(t, []string{"mail"}, events.wakes)
+	require.NotEmpty(t, events.errors, "the lost connection is reported")
+}
+
+// J63: a connection that cannot be opened is reported and tried again.
+func TestTheListenerRetriesAFailedConnect(t *testing.T) {
+	_, pool := newStore(t)
+	attempts := 0
+	connect := func(ctx context.Context) (*pgx.Conn, error) {
+		attempts++ // Run's goroutine only
+		if attempts == 1 {
+			return nil, errors.New("connection refused")
+		}
+		return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	}
+	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{Connect: connect, RetryInterval: time.Millisecond})
+	require.NoError(t, err)
+	events := &feedEvents{changed: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	go func() { returned <- listener.Run(ctx, events.receiver()) }()
+
+	events.await(t, func(e *feedEvents) bool { return e.resyncs == 1 })
+	cancel()
+
+	require.ErrorIs(t, <-returned, context.Canceled)
+	require.Len(t, events.errors, 1)
+	require.ErrorContains(t, events.errors[0], "connection refused")
+}

@@ -36,15 +36,25 @@ const (
 	OperationRescue       OperationName = "rescue"
 	OperationSweep        OperationName = "sweep"
 	OperationSchedules    OperationName = "schedules"
+	// OperationListen is the WakeFeed's connection: a success for every (re)connect, a failure
+	// for every lost or refused connection (J63).
+	OperationListen OperationName = "listen"
+	// OperationNextRun reads when the earliest scheduled job of a queue is due, for the timer
+	// of a worker with a WakeFeed (J63).
+	OperationNextRun OperationName = "next_run"
 )
 
 // Operation is one background store operation.
 type Operation struct {
 	Name     OperationName
-	Queue    string // empty for rescue, sweep and schedules, which cover every queue
+	Queue    string // empty for rescue, sweep, schedules and listen, which cover every queue
 	Count    int    // jobs claimed, leases held, jobs finished or given progress, rescued, deleted or enqueued
 	Duration time.Duration
 	Err      error
+	// Wake is why Run's queue runner claimed, for OperationClaim; empty for every other
+	// operation and for the claims of RunDue. Claims counted by wake show whether
+	// notifications or the safety poll find the work (J63).
+	Wake Wake
 }
 
 // Propagator carries request-scoped values from the context that enqueues a job to the

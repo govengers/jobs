@@ -23,6 +23,7 @@ const uniqueKeyRetries = 3
 type Store struct {
 	pool        *pgxpool.Pool
 	propagators []jobs.Propagator
+	notify      bool
 }
 
 // Options configures a Store.
@@ -31,6 +32,16 @@ type Options struct {
 	// Propagators write values of the enqueuing context into every job's headers; the worker's
 	// Propagators restore them.
 	Propagators []jobs.Propagator
+	// Notify sends a notification on WakeChannel, carrying the queue's name, with every write
+	// that makes a job pending: Enqueue (and so every schedule), a retry, a snooze, a release, a
+	// rescue and Retry. It is sent by the write's own statement, in the caller's transaction,
+	// and delivered when it commits, so a rolled-back enqueue wakes nobody; the notifications of
+	// one transaction for one queue are delivered once. Turn it on for every store that writes
+	// jobs of the queues a worker with a Listener consumes (J63). PostgreSQL then takes its
+	// notification lock while such a transaction commits, which serializes these commits, and
+	// refuses PREPARE TRANSACTION after a notification: keep it off where enqueues run in
+	// two-phase commits.
+	Notify bool
 }
 
 // New returns a Store on options.Pool.
@@ -43,7 +54,7 @@ func New(options *Options) (*Store, error) {
 			return nil, fmt.Errorf("postgresadapter: Options.Propagators[%d] is nil", index)
 		}
 	}
-	return &Store{pool: options.Pool, propagators: append([]jobs.Propagator(nil), options.Propagators...)}, nil
+	return &Store{pool: options.Pool, propagators: append([]jobs.Propagator(nil), options.Propagators...), notify: options.Notify}, nil
 }
 
 // Executor runs the statements of Enqueue, CancelOn and RetryOn: a pgx.Tx, a *pgxpool.Pool, a
@@ -53,11 +64,16 @@ type Executor interface {
 	QueryRow(ctx context.Context, statement string, arguments ...any) pgx.Row
 }
 
-const insertJob = `
-INSERT INTO govengers_jobs (queue, kind, payload, headers, run_at, maximum_attempts, unique_key)
-VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, NULLIF($7, ''))
-ON CONFLICT (queue, unique_key) WHERE unique_key IS NOT NULL AND status = 'pending' DO NOTHING
-RETURNING id`
+// insertJob inserts a job and, when $8 is true, notifies its queue (wakeCondition). A job whose
+// unique key a pending job holds inserts nothing and sends nothing: that job is pending already.
+var insertJob = `
+WITH inserted AS (
+    INSERT INTO govengers_jobs (queue, kind, payload, headers, run_at, maximum_attempts, unique_key)
+    VALUES ($1, $2, $3, $4, COALESCE($5, now()), $6, NULLIF($7, ''))
+    ON CONFLICT (queue, unique_key) WHERE unique_key IS NOT NULL AND status = 'pending' DO NOTHING
+    RETURNING id, queue, status
+)
+SELECT id FROM inserted WHERE ` + wakeCondition("$8", "inserted")
 
 const selectPendingUniqueJob = `
 SELECT id FROM govengers_jobs WHERE queue = $1 AND unique_key = $2 AND status = 'pending'`
@@ -87,7 +103,7 @@ func (s *Store) Enqueue(ctx context.Context, executor Executor, preparedJobs ...
 	}
 	ids := make([]uuid.UUID, 0, len(preparedJobs))
 	for index, job := range preparedJobs {
-		id, err := insert(ctx, executor, job, payloads[index], headers)
+		id, err := s.insert(ctx, executor, job, payloads[index], headers)
 		if err != nil {
 			return ids, err
 		}
@@ -108,14 +124,14 @@ func encodePayloads(preparedJobs []*jobs.PreparedJob) ([]json.RawMessage, error)
 	return payloads, nil
 }
 
-func insert(ctx context.Context, executor Executor, job *jobs.PreparedJob, payload json.RawMessage, headers map[string]string) (uuid.UUID, error) {
+func (s *Store) insert(ctx context.Context, executor Executor, job *jobs.PreparedJob, payload json.RawMessage, headers map[string]string) (uuid.UUID, error) {
 	var runAt *time.Time
 	if !job.RunAt().IsZero() {
 		runAt = new(job.RunAt())
 	}
 	for range uniqueKeyRetries {
 		var id uuid.UUID
-		err := executor.QueryRow(ctx, insertJob, job.Queue(), job.Kind(), payload, headers, runAt, job.MaximumAttempts(), job.UniqueKey()).Scan(&id)
+		err := executor.QueryRow(ctx, insertJob, job.Queue(), job.Kind(), payload, headers, runAt, job.MaximumAttempts(), job.UniqueKey(), s.notify).Scan(&id)
 		if isSerializationFailure(err) {
 			return uuid.Nil, fmt.Errorf("enqueue %s with unique key %q: %w", job.Kind(), job.UniqueKey(), ErrSerializationFailure)
 		}

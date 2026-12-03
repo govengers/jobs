@@ -38,9 +38,9 @@ func Main(m *testing.M) { goleak.VerifyTestMain(server.Main(m)) }
 // and MigrationV2 applied; the pool is closed and the database dropped when the test ends. The
 // pool's connection string, pool.Config().ConnString(), reaches the same database, for processes
 // the test starts.
-func New(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	return server.Pool(t)
+func New(tb testing.TB) *pgxpool.Pool {
+	tb.Helper()
+	return server.Pool(tb)
 }
 
 // NewMigrated is New with the given migrations instead of every migration of the module: the

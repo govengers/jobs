@@ -81,8 +81,10 @@ func (s *Store) ExtendLeases(ctx context.Context, leases []jobs.Lease, duration 
 
 // finishJob ends an attempt. A pending result of a job whose cancellation was requested
 // becomes cancelled; the CHECK on lease_token holds because every result leaves running. The
-// result is kept only by a completed job; $8 says whether $9 and $10 carry progress.
-const finishJob = `
+// result is kept only by a completed job; $8 says whether $9 and $10 carry progress. A job that
+// is pending again (a retry, a snooze, a release) notifies its queue when $12 is true.
+var finishJob = `
+WITH finished AS (
 UPDATE govengers_jobs SET
     status = CASE WHEN $3::text = 'pending' AND cancel_requested THEN 'cancelled' ELSE $3::text END,
     run_at = CASE WHEN $3::text = 'pending' THEN now() + $4::bigint * interval '1 microsecond' ELSE run_at END,
@@ -98,7 +100,9 @@ UPDATE govengers_jobs SET
     worker = NULL,
     updated_at = now()
 WHERE id = $1 AND lease_token = $2 AND status = 'running'
-RETURNING status`
+RETURNING queue, status
+)
+SELECT status FROM finished WHERE ` + wakeCondition("$12", "finished")
 
 // Finish implements jobs.Store.
 func (s *Store) Finish(ctx context.Context, finish *jobs.Finish) (jobs.Status, error) {
@@ -109,7 +113,7 @@ func (s *Store) Finish(ctx context.Context, finish *jobs.Finish) (jobs.Status, e
 	}
 	err := s.pool.QueryRow(ctx, finishJob, finish.Lease.JobID, finish.Lease.Token, string(finish.Status), finish.Delay.Microseconds(),
 		finish.ReturnAttempt, finish.Error, string(finish.ErrorClass), finish.Progress != nil, progress.Fraction, progress.Message,
-		[]byte(finish.Result)).Scan(&stored)
+		[]byte(finish.Result), s.notify).Scan(&stored)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return "", nil // the lease is no longer held
@@ -135,14 +139,15 @@ func (s *Store) WriteProgress(ctx context.Context, lease jobs.Lease, progress jo
 
 // rescueJobs returns jobs whose lease expired. The attempt the lost lease belonged to counts,
 // so a job that kills its worker every time ends dead instead of looping.
-const rescueJobs = `
+// A job that is pending again notifies its queue when $2 is true.
+var rescueJobs = `
 WITH expired AS (
     SELECT id FROM govengers_jobs
     WHERE status = 'running' AND lease_until < now()
     ORDER BY lease_until
     LIMIT $1
     FOR UPDATE SKIP LOCKED
-)
+), rescued AS (
 UPDATE govengers_jobs AS job SET
     status = CASE
         WHEN job.cancel_requested THEN 'cancelled'
@@ -158,15 +163,18 @@ UPDATE govengers_jobs AS job SET
     worker = NULL,
     updated_at = now()
 FROM expired
-WHERE job.id = expired.id`
+WHERE job.id = expired.id
+RETURNING job.queue, job.status
+)
+SELECT count(*) FROM rescued WHERE ` + wakeCondition("$2", "rescued")
 
 // Rescue implements jobs.Store.
 func (s *Store) Rescue(ctx context.Context, limit int) (int, error) {
-	tag, err := s.pool.Exec(ctx, rescueJobs, limit)
-	if err != nil {
+	var rescued int
+	if err := s.pool.QueryRow(ctx, rescueJobs, limit, s.notify).Scan(&rescued); err != nil {
 		return 0, wrapDriverError(err, "rescue jobs with an expired lease")
 	}
-	return int(tag.RowsAffected()), nil
+	return rescued, nil
 }
 
 const sweepJobs = `

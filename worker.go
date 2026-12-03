@@ -64,6 +64,10 @@ type WorkerOptions struct {
 	Propagators []Propagator // restore the enqueuing context's values before the handler runs (J15)
 	Observer    Observer     // nil reports nothing
 	Schedules   []Schedule   // recurring jobs this worker enqueues once per period with every other worker
+	// WakeFeed wakes a queue when a job of it becomes pending (postgresadapter.Listener). With
+	// it, a queue arms a timer for its earliest scheduled job and its PollInterval defaults to
+	// DefaultWakePollInterval; without it, the queues poll every DefaultPollInterval (J63).
+	WakeFeed WakeFeed
 	// DrainTimeout is how long Run lets running handlers finish after its context is cancelled;
 	// then their contexts are cancelled and their jobs released to another worker.
 	DrainTimeout     time.Duration
@@ -81,7 +85,10 @@ type QueueOptions struct {
 	// lease every LeaseDuration/3 while the handler runs, so it does not depend on how long a job
 	// takes. (A Lease is the claim itself: a job ID and a token.)
 	LeaseDuration time.Duration
-	PollInterval  time.Duration // how long an idle queue waits before it looks for jobs again
+	// PollInterval is how long an idle queue waits before it looks for jobs again: the only
+	// wake without a WakeFeed (default DefaultPollInterval), the safety net with one (default
+	// DefaultWakePollInterval).
+	PollInterval time.Duration
 	// ProgressInterval is the shortest time between two progress writes of one attempt; reports
 	// in between are coalesced into the latest (ReportProgress).
 	ProgressInterval time.Duration
@@ -98,6 +105,7 @@ type Worker struct {
 	propagators []Propagator
 	observer    guardedObserver
 	schedules   []Schedule
+	wakeFeed    WakeFeed
 	timing      timing
 
 	mutex    sync.Mutex
@@ -115,7 +123,7 @@ func NewWorker(options *WorkerOptions) (*Worker, error) {
 	if options == nil || options.Store == nil {
 		return nil, errors.New("jobs: WorkerOptions.Store is required")
 	}
-	queues, err := queuesWithDefaults(options.Queues)
+	queues, err := queuesWithDefaults(options.Queues, options.WakeFeed != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +154,7 @@ func NewWorker(options *WorkerOptions) (*Worker, error) {
 		propagators: append([]Propagator(nil), options.Propagators...),
 		observer:    guardedObserver{observer: observer},
 		schedules:   schedules,
+		wakeFeed:    options.WakeFeed,
 		timing:      durations,
 		handlers:    map[string]registeredHandler{},
 	}, nil
@@ -206,9 +215,15 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer w.stop()
 	group, groupContext := errgroup.WithContext(ctx)
 	dependencies := w.runnerDependencies(handlers)
+	dependencies.timedWakes = w.wakeFeed != nil
+	runners := make(map[string]*queueRunner, len(w.queues))
 	for queue, options := range w.queues {
 		runner := newQueueRunner(dependencies, queue, options, group)
+		runners[queue] = runner
 		group.Go(recovering(func() error { return runner.run(groupContext) }))
+	}
+	if w.wakeFeed != nil {
+		group.Go(recovering(func() error { return w.runWakeFeed(groupContext, runners) }))
 	}
 	group.Go(recovering(func() error { return w.maintain(groupContext) }))
 	if len(w.schedules) > 0 {

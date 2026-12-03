@@ -167,7 +167,8 @@ UPDATE govengers_jobs SET
     finished_at = CASE WHEN status = 'pending' THEN now() ELSE finished_at END,
     cancel_requested = true,
     updated_at = now()
-WHERE id = $1 AND status IN ('pending', 'running')`
+WHERE id = $1 AND status IN ('pending', 'running')
+RETURNING id`
 
 // Cancel cancels the job with id: a pending job at once, a running job when its worker's next
 // heartbeat reads the request, which cancels the handler's context with cause jobs.ErrCancelled.
@@ -179,13 +180,14 @@ func (s *Store) Cancel(ctx context.Context, id uuid.UUID) error {
 // CancelOn is Cancel on executor, usually the caller's transaction, so the cancellation commits
 // or rolls back with the caller's change.
 func (s *Store) CancelOn(ctx context.Context, executor Executor, id uuid.UUID) error {
-	return updateOne(ctx, executor, cancelUpdate, id)
+	return updateOne(ctx, executor, cancelUpdate, id, id)
 }
 
-// retryJob starts a dead job over: its attempts, its last error with its class, its progress,
+// retryJob starts a dead job over and notifies its queue when $2 is true: its attempts, its last error with its class, its progress,
 // its start and a cancellation requested before it died are reset, so the first heartbeat of
 // the new run does not cancel it.
-const retryJob = `
+var retryJob = `
+WITH retried AS (
 UPDATE govengers_jobs SET
     status = 'pending',
     attempt = 0,
@@ -198,7 +200,10 @@ UPDATE govengers_jobs SET
     progress = NULL,
     progress_message = NULL,
     updated_at = now()
-WHERE id = $1 AND status = 'dead'`
+WHERE id = $1 AND status = 'dead'
+RETURNING id, queue, status
+)
+SELECT id FROM retried WHERE ` + wakeCondition("$2", "retried")
 
 // Retry returns the dead job with id to pending with its attempts, its last error, its
 // progress and any earlier cancellation request reset. It returns ErrNotFound or ErrNotDead.
@@ -208,11 +213,12 @@ func (s *Store) Retry(ctx context.Context, id uuid.UUID) error {
 
 // RetryOn is Retry on executor, usually the caller's transaction.
 func (s *Store) RetryOn(ctx context.Context, executor Executor, id uuid.UUID) error {
-	return updateOne(ctx, executor, retryUpdate, id)
+	return updateOne(ctx, executor, retryUpdate, id, id, s.notify)
 }
 
-// adminUpdate is one admin operation that updates a job: its statement, the error of a job in
-// a status the statement does not change, and its name for the errors.
+// adminUpdate is one admin operation that updates a job: its statement (returning the job's id,
+// $1 the id), the error of a job in a status the statement does not change, and its name for
+// the errors.
 type adminUpdate struct {
 	statement   string
 	wrongStatus error
@@ -224,11 +230,11 @@ var (
 	retryUpdate  = adminUpdate{statement: retryJob, wrongStatus: ErrNotDead, name: "retry"}
 )
 
-// updateOne runs update on the job with id and tells a missing job (ErrNotFound) from one in
-// the wrong status when it matched no row.
-func updateOne(ctx context.Context, executor Executor, update adminUpdate, id uuid.UUID) error {
+// updateOne runs update with arguments on the job with id and tells a missing job (ErrNotFound)
+// from one in the wrong status when it matched no row.
+func updateOne(ctx context.Context, executor Executor, update adminUpdate, id uuid.UUID, arguments ...any) error {
 	var updated uuid.UUID
-	err := executor.QueryRow(ctx, update.statement+" RETURNING id", id).Scan(&updated)
+	err := executor.QueryRow(ctx, update.statement, arguments...).Scan(&updated)
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return wrapDriverError(err, "%s job %s", update.name, id)
 	}

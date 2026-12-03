@@ -1,0 +1,295 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// idleStore is a Store with no jobs: claims find nothing, the maintenance does nothing. A test
+// may hold every claim at gate and give the time until the next run.
+type idleStore struct {
+	mutex   sync.Mutex
+	gate    chan struct{} // when set, every claim waits until it is closed
+	nextRun []time.Duration
+	failing bool // claims fail
+	reads   int  // UntilNextRun calls
+}
+
+func (s *idleStore) Claim(context.Context, *ClaimRequest) ([]*Claim, error) {
+	s.mutex.Lock()
+	gate, failing := s.gate, s.failing
+	s.mutex.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	if failing {
+		return nil, errors.New("connection refused")
+	}
+	return nil, nil
+}
+
+func (s *idleStore) UntilNextRun(context.Context, string) (time.Duration, bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.reads++
+	if len(s.nextRun) == 0 {
+		return 0, false, nil
+	}
+	next := s.nextRun[0]
+	s.nextRun = s.nextRun[1:]
+	return next, true, nil
+}
+
+func (s *idleStore) hold() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.gate = make(chan struct{})
+}
+
+func (s *idleStore) release() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	close(s.gate)
+	s.gate = nil
+}
+
+func (s *idleStore) ExtendLeases(context.Context, []Lease, time.Duration) ([]HeldLease, error) {
+	return nil, nil
+}
+func (s *idleStore) Finish(context.Context, *Finish) (Status, error)              { return "", nil }
+func (s *idleStore) WriteProgress(context.Context, Lease, Progress) (bool, error) { return false, nil }
+func (s *idleStore) Rescue(context.Context, int) (int, error)                     { return 0, nil }
+func (s *idleStore) Sweep(context.Context, *SweepRequest) (int, error)            { return 0, nil }
+func (s *idleStore) EnqueueDueSchedule(context.Context, Schedule) (bool, error)   { return false, nil }
+
+// handFeed is a WakeFeed the test drives: Run hands its receiver over and waits for the end,
+// or returns stopWith at once when it is set.
+type handFeed struct {
+	receivers chan *WakeReceiver
+	stopWith  error
+}
+
+func (f *handFeed) Run(ctx context.Context, receiver *WakeReceiver) error {
+	if f.stopWith != nil {
+		return f.stopWith
+	}
+	f.receivers <- receiver
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// claimRecorder records the claims and listen operations with the bubble's time since start.
+type claimRecorder struct {
+	mutex   sync.Mutex
+	started time.Time
+	claims  []recordedClaim
+	listens []error
+}
+
+type recordedClaim struct {
+	queue string
+	wake  Wake
+	at    time.Duration
+}
+
+func (r *claimRecorder) AttemptFinished(*Outcome) {}
+
+func (r *claimRecorder) OperationFinished(operation *Operation) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if operation.Name == OperationClaim {
+		r.claims = append(r.claims, recordedClaim{queue: operation.Queue, wake: operation.Wake, at: time.Since(r.started)})
+	}
+	if operation.Name == OperationListen {
+		r.listens = append(r.listens, operation.Err)
+	}
+}
+
+func (r *claimRecorder) wakes(queue string) []Wake {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	var wakes []Wake
+	for _, claim := range r.claims {
+		if claim.queue == queue {
+			wakes = append(wakes, claim.wake)
+		}
+	}
+	return wakes
+}
+
+func (r *claimRecorder) times(queue string) []time.Duration {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	var times []time.Duration
+	for _, claim := range r.claims {
+		if claim.queue == queue {
+			times = append(times, claim.at)
+		}
+	}
+	return times
+}
+
+// runInBubble starts a worker on store inside the synctest bubble and stops it when the test
+// function returns.
+func runInBubble(t *testing.T, store Store, feed WakeFeed, queues map[string]QueueOptions) *claimRecorder {
+	t.Helper()
+	recorder := &claimRecorder{started: time.Now()}
+	worker, err := NewWorker(&WorkerOptions{Store: store, Name: "bubble", Queues: queues, WakeFeed: feed, Observer: recorder})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	returned := make(chan error, 1)
+	go func() { returned <- worker.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-returned)
+	})
+	return recorder
+}
+
+// J63: any number of wakes between two claims costs one claim: a burst of a thousand
+// notifications that arrive while a claim runs wakes the queue once more, not a thousand times.
+func TestABurstOfWakesCostsOneClaimPerCycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &idleStore{}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		receiver := <-feed.receivers
+		synctest.Wait()
+		require.Equal(t, []Wake{WakeStart}, recorder.wakes("mail"))
+
+		store.hold()
+		receiver.Wake("mail")
+		synctest.Wait() // the claim of the first wake waits at the gate
+		for range 999 {
+			receiver.Wake("mail")
+		}
+		store.release()
+		synctest.Wait()
+
+		require.Equal(t, []Wake{WakeStart, WakeNotification, WakeNotification}, recorder.wakes("mail"))
+	})
+}
+
+// J63: a resync claims every queue once and counts as a successful listen; an empty queue name
+// wakes every queue, the name of a queue the worker does not consume none.
+func TestResyncAndWakesReachTheRightQueues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, &idleStore{}, feed, map[string]QueueOptions{"mail": {}, "reports": {}})
+		receiver := <-feed.receivers
+		synctest.Wait()
+
+		receiver.Resync()
+		synctest.Wait()
+		receiver.Wake("mail")
+		receiver.Wake("billing")
+		synctest.Wait()
+		receiver.Wake("")
+		synctest.Wait()
+		receiver.Failed(errors.New("connection reset"))
+
+		require.Equal(t, []Wake{WakeStart, WakeResync, WakeNotification, WakeNotification}, recorder.wakes("mail"))
+		require.Equal(t, []Wake{WakeStart, WakeResync, WakeNotification}, recorder.wakes("reports"))
+		require.Len(t, recorder.listens, 2)
+		require.NoError(t, recorder.listens[0], "a resync is a successful listen")
+		require.EqualError(t, recorder.listens[1], "connection reset")
+	})
+}
+
+// J63: with a WakeFeed a queue arms a timer for the earliest scheduled job it read after a
+// claim, and otherwise waits DefaultWakePollInterval, the safety net.
+func TestTheTimerStartsAScheduledJobAndThePollIsTheSafetyNet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &idleStore{nextRun: []time.Duration{5 * time.Second}}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		<-feed.receivers
+
+		time.Sleep(5*time.Second + DefaultWakePollInterval + time.Second)
+		synctest.Wait()
+
+		require.Equal(t, []Wake{WakeStart, WakeTimer, WakePoll}, recorder.wakes("mail"))
+		require.Equal(t, []time.Duration{0, 5 * time.Second, 5*time.Second + DefaultWakePollInterval}, recorder.times("mail"))
+	})
+}
+
+// J63: a timer is only armed when it is earlier than the poll; a scheduled job further away
+// than the PollInterval is read again at the next poll.
+func TestAScheduledJobBeyondThePollIntervalWaitsForThePoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &idleStore{nextRun: []time.Duration{time.Hour}}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {PollInterval: time.Minute}})
+		<-feed.receivers
+
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+
+		require.Equal(t, []time.Duration{0, time.Minute}, recorder.times("mail"))
+	})
+}
+
+// J63, compatibility (LIB-001): without a WakeFeed nothing changes; the queue polls every
+// DefaultPollInterval and never reads the next run time.
+func TestWithoutAWakeFeedTheQueuePollsEverySecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &idleStore{nextRun: []time.Duration{100 * time.Millisecond}}
+		recorder := runInBubble(t, store, nil, map[string]QueueOptions{"mail": {}})
+
+		time.Sleep(3*DefaultPollInterval + time.Millisecond)
+		synctest.Wait()
+
+		require.Equal(t, []Wake{WakeStart, WakePoll, WakePoll, WakePoll}, recorder.wakes("mail"))
+		require.Equal(t, []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second}, recorder.times("mail"))
+		require.Zero(t, store.reads)
+	})
+}
+
+// J63: a feed that stops is reported as a failed listen, and the queues keep polling at
+// their safety interval.
+func TestAStoppedWakeFeedLeavesTheQueuesPolling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		feed := &handFeed{stopWith: errors.New("listener gone")}
+		recorder := runInBubble(t, &idleStore{}, feed, map[string]QueueOptions{"mail": {}})
+
+		time.Sleep(DefaultWakePollInterval + time.Second)
+		synctest.Wait()
+
+		require.Equal(t, []Wake{WakeStart, WakePoll}, recorder.wakes("mail"))
+		require.Len(t, recorder.listens, 1)
+		require.ErrorContains(t, recorder.listens[0], "listener gone")
+	})
+}
+
+// J63: after a failed claim a worker with a WakeFeed tries again within a second, not after
+// its long safety interval.
+func TestAFailedClaimIsRetriedWithinASecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &idleStore{failing: true}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		<-feed.receivers
+
+		time.Sleep(2*failedClaimRetry + time.Millisecond)
+		synctest.Wait()
+
+		require.Equal(t, []time.Duration{0, failedClaimRetry, 2 * failedClaimRetry}, recorder.times("mail"))
+	})
+}
+
+func TestThePollIntervalDefaultsToTheSafetyIntervalWithAWakeFeed(t *testing.T) {
+	withFeed, err := queuesWithDefaults(map[string]QueueOptions{"mail": {}, "reports": {PollInterval: time.Minute}}, true)
+	require.NoError(t, err)
+	without, err := queuesWithDefaults(map[string]QueueOptions{"mail": {}}, false)
+	require.NoError(t, err)
+
+	require.Equal(t, DefaultWakePollInterval, withFeed["mail"].PollInterval)
+	require.Equal(t, time.Minute, withFeed["reports"].PollInterval, "an explicit interval stays")
+	require.Equal(t, DefaultPollInterval, without["mail"].PollInterval)
+}

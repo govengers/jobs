@@ -136,6 +136,7 @@ type recordingObserver struct {
 	outcomes   []jobs.Outcome
 	operations map[jobs.OperationName]int
 	failures   map[jobs.OperationName]int // operations with an error
+	claims     []jobs.Operation
 }
 
 func (o *recordingObserver) AttemptFinished(outcome *jobs.Outcome) {
@@ -151,6 +152,9 @@ func (o *recordingObserver) OperationFinished(operation *jobs.Operation) {
 		o.operations, o.failures = map[jobs.OperationName]int{}, map[jobs.OperationName]int{}
 	}
 	o.operations[operation.Name]++
+	if operation.Name == jobs.OperationClaim {
+		o.claims = append(o.claims, *operation)
+	}
 	if operation.Err != nil {
 		o.failures[operation.Name]++
 	}
