@@ -12,6 +12,8 @@ jobStore, err := postgresadapter.New(&postgresadapter.Options{
 
 `Notify` sends `pg_notify('govengers_jobs', <queue>)` with every write that leaves a job pending, inside that write's statement and transaction; `postgresadapter.Listener` is the worker's side ([Worker](Worker.md#wake-on-enqueue)). It needs no schema change. Two costs keep it opt-in: PostgreSQL takes its notification lock while a notifying transaction commits, so these commits serialize (a few thousand per second at most), and a transaction that notified cannot be prepared for two-phase commit.
 
+Notifications wait in PostgreSQL's notification queue (8 GB by default) until every listening session of the cluster has read them. A session that LISTENs and then idles inside an open transaction pins the queue; once it is full, every notifying commit fails with SQLSTATE 54000 ("too many notifications in the NOTIFY queue"), and with it the enqueuing transaction. Watch `SELECT pg_notification_queue_usage()` (PostgreSQL also logs a warning from half full on, with the blocking process) and end that session with `pg_terminate_backend(pid)`; the queue drains at once. `postgresadapter.Listener` reads continuously and never opens a transaction.
+
 ## Schema
 
 `postgresadapter.MigrationV1` creates `govengers_jobs` and `govengers_job_schedules` with their indexes. Run it as one of your goose migrations: copy its SQL into `internal/database/migrations/00042_jobs.sql` under `-- +goose Up`, or execute the constant from a Go migration you register with goose's provider (no `init()`, DES-002). The tests of this module apply the same constant, so the copied SQL is the tested schema.
