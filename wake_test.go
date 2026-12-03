@@ -206,7 +206,7 @@ func TestAScheduledJobStartsAtItsTimeByTheTimer(t *testing.T) {
 	harness.run(worker)
 	harness.awaitWake("mail", jobs.WakeResync)
 
-	id := harness.enqueue(context.Background(), mailKind(nil).New(mailPayload{Recipient: "later"}, &jobs.EnqueueOptions{RunAt: time.Now().Add(400 * time.Millisecond)}))
+	id := harness.enqueue(context.Background(), mailKind(nil).New(mailPayload{Recipient: "later"}, &jobs.EnqueueOptions{RunAt: time.Now().Add(150 * time.Millisecond)}))
 	receive(t, started, "start of the scheduled job")
 
 	record := harness.eventuallyStatus(id, jobs.StatusCompleted)
@@ -267,7 +267,7 @@ func TestWithoutTheWakeThePollServes(t *testing.T) {
 			silent, err := postgresadapter.New(&postgresadapter.Options{Pool: harness.pool})
 			require.NoError(harness.t, err)
 			harness.store = silent
-			return &jobs.WorkerOptions{Queues: map[string]jobs.QueueOptions{"mail": {LeaseDuration: testLease, PollInterval: 200 * time.Millisecond}}, WakeFeed: listener(harness.t, harness.pool)}
+			return &jobs.WorkerOptions{Queues: map[string]jobs.QueueOptions{"mail": {LeaseDuration: testLease, PollInterval: 50 * time.Millisecond}}, WakeFeed: listener(harness.t, harness.pool)}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
