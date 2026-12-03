@@ -39,7 +39,12 @@ type queueRunner struct {
 	// overdue counts the claim cycles in a row that left a due job behind; only the poll loop
 	// touches it. It backs the next try off, so a job another transaction keeps locked does not
 	// make the queue spin.
-	overdue  int
+	overdue int
+	// deadline is the earliest run time of a scheduled job the queue read, kept until a claim
+	// that started at or after it succeeded; only the poll loop touches it. A later read that
+	// finds the job due already (it became due between the claim and the read) cannot push the
+	// claim at its run time back.
+	deadline time.Time
 	attempts sync.WaitGroup
 
 	mutex sync.Mutex
@@ -134,8 +139,10 @@ const (
 func (r *queueRunner) nextWait(ctx context.Context, cycle claimed) (time.Duration, Wake) {
 	switch cycle {
 	case claimedFull:
+		r.overdue = 0 // jobs flow again: a later due row starts its backoff over
 		return 0, WakeBacklog
 	case claimedFailed:
+		r.overdue = 0 // the failed claim has its own retry
 		if r.timedWakes {
 			return min(r.options.PollInterval, failedClaimRetry), WakePoll
 		}
@@ -149,15 +156,23 @@ func (r *queueRunner) nextWait(ctx context.Context, cycle claimed) (time.Duratio
 }
 
 // timerWait arms the timer after a claim that left slots free, for the earliest of three
-// deadlines: the PollInterval; the earliest job scheduled in the future, at its run time; and,
-// when a job is due already (the claim ran an instant before its run time, or another
-// transaction holds its row), another try after overdueRetry, doubling with every such cycle in
-// a row up to failedClaimRetry. The overdue retry never pushes a scheduled job's deadline back.
+// deadlines: the PollInterval; the run time of the earliest scheduled job, kept until a claim at
+// or after it succeeded (r.deadline); and, when a job is due already (the claim ran an instant
+// before its run time, or another transaction holds its row), another try after overdueRetry,
+// doubling with every such cycle in a row up to failedClaimRetry. Neither the overdue retry nor a
+// later read pushes a scheduled job's deadline back.
 func (r *queueRunner) timerWait(ctx context.Context) (time.Duration, Wake) {
 	delay, wake := r.options.PollInterval, WakePoll
 	next := r.readNextRun(ctx)
-	if next.Scheduled && next.Until < delay {
-		delay, wake = max(next.Until, 0), WakeTimer
+	if next.Scheduled && next.Until < delay { // a later one is read again at the poll
+		if at := time.Now().Add(max(next.Until, 0)); r.deadline.IsZero() || at.Before(r.deadline) {
+			r.deadline = at
+		}
+	}
+	if !r.deadline.IsZero() {
+		if until := max(time.Until(r.deadline), 0); until < delay {
+			delay, wake = until, WakeTimer
+		}
 	}
 	if !next.Due {
 		r.overdue = 0
@@ -201,6 +216,9 @@ func (r *queueRunner) claimAndStart(ctx context.Context, wake Wake) claimed {
 	claims, err := r.claimFor(ctx, free, wake)
 	if err != nil {
 		return claimedFailed
+	}
+	if !r.deadline.IsZero() && !claimStarted.Before(r.deadline) {
+		r.deadline = time.Time{} // the claim at the run time happened: the next read decides
 	}
 	for _, claim := range claims {
 		r.start(ctx, claim, claimStarted)

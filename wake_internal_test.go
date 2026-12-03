@@ -21,8 +21,9 @@ type idleStore struct {
 	nextRun  []time.Duration
 	due      bool
 	deadline time.Time
-	failing  bool // claims fail
-	reads    int  // NextRun calls
+	failing  bool          // claims fail
+	reads    int           // NextRun calls
+	takes    time.Duration // how long a claim takes
 }
 
 func (s *idleStore) Claim(context.Context, *ClaimRequest) ([]*Claim, error) {
@@ -32,6 +33,7 @@ func (s *idleStore) Claim(context.Context, *ClaimRequest) ([]*Claim, error) {
 	if gate != nil {
 		<-gate
 	}
+	time.Sleep(s.takes) // the bubble's clock
 	if failing {
 		return nil, errors.New("connection refused")
 	}
@@ -310,7 +312,7 @@ func TestAWakeJustBeforeTheDeadlineDoesNotLoseTheTimer(t *testing.T) {
 		synctest.Wait()
 
 		require.Equal(t, []Wake{WakeStart, WakeNotification, WakeTimer}, recorder.wakes("mail"))
-		require.Equal(t, []time.Duration{0, 5*time.Second - time.Millisecond, 5*time.Second - time.Millisecond + overdueRetry}, recorder.times("mail"))
+		require.Equal(t, []time.Duration{0, 5*time.Second - time.Millisecond, 5 * time.Second}, recorder.times("mail"), "the armed deadline stays")
 	})
 }
 
@@ -362,6 +364,37 @@ func TestAHeldDueRowDoesNotPushBackTheTimer(t *testing.T) {
 
 		require.Contains(t, recorder.times("mail"), 700*time.Millisecond, "the scheduled job's deadline")
 		require.Equal(t, []time.Duration{0, 10, 30, 70, 150, 310, 630, 700}, milliseconds(recorder.times("mail")[:8]))
+	})
+}
+
+// Review round 3: with the overdue retry at its 1 s ceiling, a claim that starts a hair before a
+// scheduled job's run time finds nothing, and the read after it, a hair after the run time,
+// reports the job due, no longer scheduled. The armed deadline stays: the queue claims again at
+// once, not after the overdue retry's second.
+func TestTheArmedDeadlineSurvivesAReadThatFindsTheJobDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		deadline := started.Add(10 * time.Second)
+		store := &idleStore{due: true, deadline: deadline, takes: 2 * time.Millisecond}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		receiver := <-feed.receivers
+
+		time.Sleep(time.Until(deadline) - time.Millisecond)
+		synctest.Wait()
+		times := recorder.times("mail")
+		require.Equal(t, time.Second+store.takes, times[len(times)-1]-times[len(times)-2], "the overdue retry is at its ceiling")
+		receiver.Wake("mail") // claims at the deadline minus a hair, reads at the deadline plus a hair
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		wakes, times := recorder.wakes("mail"), recorder.times("mail")
+		// the recorder notes a claim when it ended, store.takes after it started
+		claimAt := deadline.Sub(started) - time.Millisecond + store.takes
+		require.Equal(t, claimAt, times[len(times)-2])
+		require.Equal(t, WakeNotification, wakes[len(wakes)-2])
+		require.Equal(t, claimAt+store.takes, times[len(times)-1], "the next claim follows at once")
+		require.Equal(t, WakeTimer, wakes[len(wakes)-1])
 	})
 }
 
