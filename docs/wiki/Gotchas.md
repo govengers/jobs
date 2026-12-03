@@ -17,4 +17,6 @@
 - **Results are small.** `SetResult` takes at most 64 KiB of JSON and keeps it only on success; put files in storage and their reference in the result.
 - **livewire's `TriggerSQL` on `govengers_jobs` notifies every heartbeat.** Use `postgresadapter.LivewireTriggerSQL` for the jobs table.
 - **Migrate before you deploy.** The store of this version writes the columns of `MigrationV2`; a replica that starts before the migration ran fails its claims.
+- **The wake needs both sides.** `Options.Notify` on every store that enqueues and a `WakeFeed` on the worker; one without the other leaves the queue on its safety poll (30 s with a `WakeFeed`). `claimed_total{wake="poll"}` shows it.
+- **LISTEN needs a session.** Through PgBouncer in transaction mode the listener's LISTEN is lost with the next transaction; give it a direct DSN. The enqueuing side may use any pool.
 - **One worker per process and queue set.** Two workers in one process with the same queues work, but double the polling for nothing.

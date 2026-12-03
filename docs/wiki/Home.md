@@ -24,15 +24,16 @@ Constructors are `New...(options *Options) (*X, error)` and validate at startup.
 - Work that must run once per period (nightly report, cleanup): a `jobs.Schedule` on the worker. [Schedules](Schedules.md)
 - Heavy jobs on their own pods: the same image, a second Deployment whose `JOB_QUEUES` names only the heavy queue. [Worker](Worker.md#split-deployments)
 - A job that waits for something not ready yet: return `jobs.Snooze(delay)`.
+- Pickup within milliseconds instead of the one-second poll: the wake on enqueue, `Options.Notify` on the store and a `postgresadapter.Listener` as the worker's `WakeFeed`. [Worker](Worker.md#wake-on-enqueue)
 - A long job a person watches: `jobs.ReportProgress` while it runs, `jobs.SetResult` when it is done, the view live through `livewireadapter`. [Progress-and-Results](Progress-and-Results.md)
 - Telling another service: not a job. Call its API from a job with an idempotency key; events between services are `govengers/events` (designed in docs/design.md, built on this module).
 
 ## Wiring order in main
 
 1. `pgxpool.New`; run the goose migrations, which execute `postgresadapter.MigrationV1` and `MigrationV2` (and, with livewire, `LivewireTriggerSQL`).
-2. `postgresadapter.New` with the pool and the propagators (`authadapter.Identity()`).
+2. `postgresadapter.New` with the pool and the propagators (`authadapter.Identity()`); `Notify: true` for the wake on enqueue.
 3. Repositories get the store and enqueue on their transactions.
-4. `jobs.NewWorker` with the store, the consumed queues, `wideeventadapter.NewMiddleware`, the same propagators and `prometheusadapter.New` as Observer.
+4. `jobs.NewWorker` with the store, the consumed queues, `wideeventadapter.NewMiddleware`, the same propagators and `prometheusadapter.New` as Observer; for the wake on enqueue a `postgresadapter.NewListener` on a direct DSN as `WakeFeed`.
 5. `jobs.Handle` per kind, with the job controllers' methods; with livewire, `registry.Add` the `livewireadapter.Declarations`.
 6. `group.Go(recovering(func() error { return worker.Run(ctx) }))` next to the HTTP server (CON-001); cancel on SIGTERM, wait for the group.
 

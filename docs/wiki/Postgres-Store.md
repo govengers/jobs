@@ -6,8 +6,11 @@
 jobStore, err := postgresadapter.New(&postgresadapter.Options{
     Pool:        pool,                                       // its search_path reaches the tables
     Propagators: []jobs.Propagator{authadapter.Identity()},  // inject at enqueue
+    Notify:      true,                                       // wake the workers (optional, J63)
 })
 ```
+
+`Notify` sends `pg_notify('govengers_jobs', <queue>)` with every write that leaves a job pending, inside that write's statement and transaction; `postgresadapter.Listener` is the worker's side ([Worker](Worker.md#wake-on-enqueue)). It needs no schema change. Two costs keep it opt-in: PostgreSQL takes its notification lock while a notifying transaction commits, so these commits serialize (a few thousand per second at most), and a transaction that notified cannot be prepared for two-phase commit.
 
 ## Schema
 
