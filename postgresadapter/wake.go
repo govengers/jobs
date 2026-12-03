@@ -36,12 +36,15 @@ func wakeCondition(notify, alias string) string {
     ELSE true END`
 }
 
-// selectNextRun reads whether a pending job of a queue is due and the microseconds until its earliest
-// future run, NULL without one. Both are the first row of a range of the claim index (queue,
-// run_at) WHERE status = 'pending', so a long backlog costs nothing.
+// selectNextRun reads whether a pending job of a queue is due (its earliest run time has come)
+// and the microseconds until its earliest future run, NULL without one. Both are min(run_at)
+// over the claim index (queue, run_at) WHERE status = 'pending': the planner reads the first
+// entry of an index range, an index-only scan whatever the table holds and whatever its
+// statistics say. An EXISTS over run_at <= now() was not: with statistics that show a due
+// backlog the planner scans the table (pinned by TestTheNextRunReadNeverScansTheTable).
 const selectNextRun = `
 SELECT
-    EXISTS (SELECT 1 FROM govengers_jobs WHERE queue = $1 AND status = 'pending' AND run_at <= now()),
+    COALESCE((SELECT min(run_at) FROM govengers_jobs WHERE queue = $1 AND status = 'pending') <= now(), false),
     (SELECT (EXTRACT(EPOCH FROM min(run_at) - now()) * 1000000)::bigint
      FROM govengers_jobs WHERE queue = $1 AND status = 'pending' AND run_at > now())`
 

@@ -472,3 +472,53 @@ func TestTheCloseAfterAFailedListenIsBounded(t *testing.T) {
 	}
 	require.ErrorIs(t, <-returned, context.Canceled)
 }
+
+// Review round 3: the next-run read runs after every claim that left slots free, on every
+// replica, so both its probes must be index-only scans of the claim index whatever the table
+// holds: a history of finished jobs, a future backlog and a due backlog, with fresh statistics
+// and with statistics that still show the due backlog after it was claimed.
+func TestTheNextRunReadNeverScansTheTable(t *testing.T) {
+	_, pool := newStore(t)
+	ctx := context.Background()
+	load := `
+INSERT INTO govengers_jobs (queue, kind, payload, status, run_at, maximum_attempts, finished_at)
+SELECT 'mail', 'mail.send', '{}', $1, now() + $2::bigint * interval '1 second', 1, CASE WHEN $1 = 'completed' THEN now() END
+FROM generate_series(1, $3::integer)`
+	for _, rows := range []struct {
+		status  string
+		seconds int64
+		count   int
+	}{{"completed", -3600, 200000}, {"pending", 3600, 20000}, {"pending", -60, 20000}} {
+		_, err := pool.Exec(ctx, load, rows.status, rows.seconds, rows.count)
+		require.NoError(t, err)
+	}
+	// The store sends the statement with the queue as a parameter, which PostgreSQL plans for
+	// the value (custom) or, after a few executions of a prepared statement, once (generic).
+	requireIndexOnly := func(when string) {
+		t.Helper()
+		connection, err := pool.Acquire(ctx)
+		require.NoError(t, err)
+		defer connection.Release()
+		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+			_, err := connection.Exec(ctx, "SET plan_cache_mode = "+mode)
+			require.NoError(t, err)
+			rows, err := connection.Query(ctx, "EXPLAIN "+postgresadapter.SelectNextRun, "mail")
+			require.NoError(t, err)
+			lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			require.NoError(t, err)
+			text := strings.Join(lines, "\n")
+			require.NotContains(t, text, "Seq Scan", "%s, %s:\n%s", when, mode, text)
+			require.Contains(t, text, "Index Only Scan", "%s, %s:\n%s", when, mode, text)
+		}
+		_, err = connection.Exec(ctx, "RESET plan_cache_mode")
+		require.NoError(t, err)
+	}
+
+	_, err := pool.Exec(ctx, "ANALYZE govengers_jobs")
+	require.NoError(t, err)
+	requireIndexOnly("fresh statistics")
+
+	_, err = pool.Exec(ctx, "UPDATE govengers_jobs SET status = 'completed', finished_at = now() WHERE status = 'pending' AND run_at <= now()")
+	require.NoError(t, err)
+	requireIndexOnly("statistics that still show the claimed backlog")
+}
