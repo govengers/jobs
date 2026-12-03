@@ -36,6 +36,10 @@ type queueRunner struct {
 	released chan struct{} // signals a freed slot to the poll loop
 	woken    chan struct{} // signals a notification of the WakeFeed, coalesced to one
 	resynced chan struct{} // signals a (re)connect of the WakeFeed
+	// overdue counts the claim cycles in a row that left a due job behind; only the poll loop
+	// touches it. It backs the next try off, so a job another transaction keeps locked does not
+	// make the queue spin.
+	overdue  int
 	attempts sync.WaitGroup
 
 	mutex sync.Mutex
@@ -137,11 +141,31 @@ func (r *queueRunner) nextWait(ctx context.Context, cycle claimed) (time.Duratio
 		}
 	case claimedSome:
 		if r.timedWakes {
-			if until, ok := r.untilNextRun(ctx); ok && until < r.options.PollInterval {
-				return until, WakeTimer
-			}
+			return r.timerWait(ctx)
 		}
 	case claimedNothingFree: // a freed slot wakes the queue
+	}
+	return r.options.PollInterval, WakePoll
+}
+
+// timerWait arms the timer for the earliest pending job after a claim that left slots free. A
+// job that is due already (the claim ran an instant before its run time, or another transaction
+// holds its row) is tried again soon, after overdueRetry doubling per cycle up to
+// failedClaimRetry; a job in the future at its run time; the PollInterval bounds both.
+func (r *queueRunner) timerWait(ctx context.Context) (time.Duration, Wake) {
+	until, found := r.untilNextRun(ctx)
+	switch {
+	case !found:
+		r.overdue = 0
+		return r.options.PollInterval, WakePoll
+	case until <= 0:
+		delay := min(overdueRetry<<min(r.overdue, maximumOverdueDoublings), failedClaimRetry, r.options.PollInterval)
+		r.overdue++
+		return delay, WakeTimer
+	}
+	r.overdue = 0
+	if until < r.options.PollInterval {
+		return until, WakeTimer
 	}
 	return r.options.PollInterval, WakePoll
 }
@@ -160,7 +184,7 @@ func (r *queueRunner) untilNextRun(ctx context.Context) (time.Duration, bool) {
 	r.observer.operationFinished(&Operation{
 		Name: OperationNextRun, Queue: r.queue, Count: count, Duration: time.Since(started), Err: err,
 	})
-	return max(until, 0), count == 1
+	return until, count == 1
 }
 
 // claimAndStart claims up to the free slots and starts the claimed jobs.

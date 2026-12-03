@@ -41,6 +41,16 @@ type Options struct {
 	// notification lock while such a transaction commits, which serializes these commits, and
 	// refuses PREPARE TRANSACTION after a notification: keep it off where enqueues run in
 	// two-phase commits.
+	//
+	// Notifications wait in PostgreSQL's notification queue (8 GB by default) until every
+	// session listening on any channel of the database cluster has read them. A listener that
+	// stops reading, typically a session that LISTENs and then idles inside an open transaction,
+	// pins the queue; once it is full, every notifying commit fails, so the enqueuing
+	// transaction of the caller aborts with an error (SQLSTATE 54000 "too many notifications in
+	// the NOTIFY queue"). Watch SELECT pg_notification_queue_usage() (the fraction in use;
+	// PostgreSQL also logs a warning from half full on, naming the blocking process) and end the
+	// blocking session with pg_terminate_backend(pid); the queue drains at once. Listener reads
+	// continuously and never opens a transaction, so it does not block the queue itself.
 	Notify bool
 }
 

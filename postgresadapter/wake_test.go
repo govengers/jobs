@@ -3,6 +3,7 @@ package postgresadapter_test
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -176,7 +177,6 @@ func TestUntilNextRunIsTheEarliestFutureRun(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 
-	enqueue(t, store, pool, nil) // runnable now: not a future run
 	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(2 * time.Hour)})
 	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().Add(time.Hour)})
 	until, found, err := store.UntilNextRun(ctx, "mail")
@@ -184,9 +184,39 @@ func TestUntilNextRunIsTheEarliestFutureRun(t *testing.T) {
 	require.True(t, found)
 	require.InDelta(t, time.Hour.Seconds(), until.Seconds(), 5)
 
+	enqueue(t, store, pool, nil) // due now: the worker must claim again, not wait (review round 1, finding 2)
+	until, found, err = store.UntilNextRun(ctx, "mail")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.LessOrEqual(t, until, time.Duration(0))
+
 	_, found, err = store.UntilNextRun(ctx, "reports")
 	require.NoError(t, err)
 	require.False(t, found, "another queue")
+}
+
+// Review round 1, finding 3: a run time beyond a Duration's 292 years saturates instead of
+// overflowing into a negative delay, which would make the queue claim without pause.
+func TestUntilNextRunSaturatesARunTimeCenturiesAway(t *testing.T) {
+	store, pool := newStore(t)
+	enqueue(t, store, pool, &jobs.EnqueueOptions{RunAt: time.Now().AddDate(400, 0, 0)})
+
+	until, found, err := store.UntilNextRun(context.Background(), "mail")
+
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, time.Duration(math.MaxInt64), until)
+}
+
+// Review round 1, finding 1: a DSN that does not parse is refused without quoting it: pgx's
+// error can carry the password.
+func TestAnUnparseableDSNIsRefusedWithoutItsPassword(t *testing.T) {
+	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{DSN: "host=localhost password = 'secret' port=invalid"})
+
+	require.Nil(t, listener)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret")
+	require.NotContains(t, err.Error(), "invalid")
 }
 
 func TestNewListenerValidatesOptions(t *testing.T) {

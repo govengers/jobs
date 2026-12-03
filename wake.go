@@ -16,6 +16,13 @@ const DefaultWakePollInterval = 30 * time.Second
 // safety interval does not hold back the jobs that were already pending when the claim failed.
 const failedClaimRetry = time.Second
 
+// overdueRetry is the first wait after a claim cycle that left a due job behind; it doubles with
+// every such cycle in a row (maximumOverdueDoublings times at most), bounded by failedClaimRetry.
+const (
+	overdueRetry            = 10 * time.Millisecond
+	maximumOverdueDoublings = 7
+)
+
 // WakeFeed tells a worker that a queue may have new work before its PollInterval elapsed;
 // postgresadapter.Listener implements it on PostgreSQL LISTEN/NOTIFY (J63). Run delivers to
 // receiver until ctx is cancelled and then returns ctx's error; any other return is reported to

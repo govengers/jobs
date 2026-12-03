@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"time"
 
@@ -35,12 +36,13 @@ func wakeCondition(notify, alias string) string {
     ELSE true END`
 }
 
-// untilNextRun is the time until the earliest future run of a queue in microseconds, NULL
-// without one; the claim index (queue, run_at) WHERE status = 'pending' answers it.
+// untilNextRun is the time until the earliest run of a pending job of a queue in microseconds,
+// zero or negative when one is due already, NULL without one; the claim index (queue, run_at)
+// WHERE status = 'pending' answers it.
 const untilNextRun = `
 SELECT (EXTRACT(EPOCH FROM min(run_at) - now()) * 1000000)::bigint
 FROM govengers_jobs
-WHERE queue = $1 AND status = 'pending' AND run_at > now()`
+WHERE queue = $1 AND status = 'pending'`
 
 // UntilNextRun implements jobs.Store.
 func (s *Store) UntilNextRun(ctx context.Context, queue string) (time.Duration, bool, error) {
@@ -51,7 +53,21 @@ func (s *Store) UntilNextRun(ctx context.Context, queue string) (time.Duration, 
 	if microseconds == nil {
 		return 0, false, nil
 	}
-	return time.Duration(*microseconds) * time.Microsecond, true, nil
+	return saturatedMicroseconds(*microseconds), true, nil
+}
+
+// saturatedMicroseconds converts to a Duration, which holds about 292 years: a run time further
+// away becomes the longest Duration instead of overflowing into a negative one.
+func saturatedMicroseconds(microseconds int64) time.Duration {
+	const limit = math.MaxInt64 / int64(time.Microsecond)
+	switch {
+	case microseconds > limit:
+		return math.MaxInt64
+	case microseconds < -limit:
+		return math.MinInt64
+	default:
+		return time.Duration(microseconds) * time.Microsecond
+	}
 }
 
 // ListenerOptions configures a Listener. Exactly one of DSN and Connect is required: DSN is
@@ -100,7 +116,8 @@ func NewListener(options *ListenerOptions) (*Listener, error) {
 	if resolved.DSN != "" {
 		configuration, err := pgx.ParseConfig(resolved.DSN)
 		if err != nil {
-			return nil, fmt.Errorf("postgresadapter: parse ListenerOptions.DSN: %v", err) //nolint:errorlint // LIB-010: pgx errors are not part of the API
+			// pgx's parse error can quote the DSN, password included: say only that it failed
+			return nil, errors.New("postgresadapter: ListenerOptions.DSN is not a valid connection string")
 		}
 		resolved.DSN = ""
 		resolved.Connect = func(ctx context.Context) (*pgx.Conn, error) { return pgx.ConnectConfig(ctx, configuration) }
@@ -168,7 +185,9 @@ func (l *Listener) connect(ctx context.Context) (*pgx.Conn, error) {
 		return nil, fmt.Errorf("postgresadapter: connect the wake listener: %v", err) //nolint:errorlint // LIB-010
 	}
 	if _, err := connection.Exec(connecting, "LISTEN "+WakeChannel); err != nil {
-		_ = connection.Close(context.WithoutCancel(connecting))                       // LISTEN failed; that error is the one to report
+		closing, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		_ = connection.Close(closing) // LISTEN failed; that error is the one to report
+		cancelClose()
 		return nil, fmt.Errorf("postgresadapter: listen on %s: %v", WakeChannel, err) //nolint:errorlint // LIB-010
 	}
 	return connection, nil

@@ -283,6 +283,58 @@ func TestAFailedClaimIsRetriedWithinASecond(t *testing.T) {
 	})
 }
 
+// Review round 1, finding 2: a wake just before the timer's deadline claims an instant too
+// early and finds nothing; the job is due when the next run is read, so the queue claims again
+// at once instead of waiting for the safety poll.
+func TestAWakeJustBeforeTheDeadlineDoesNotLoseTheTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &idleStore{nextRun: []time.Duration{5 * time.Second, 0}}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		receiver := <-feed.receivers
+
+		time.Sleep(5*time.Second - time.Millisecond)
+		receiver.Wake("mail")
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		require.Equal(t, []Wake{WakeStart, WakeNotification, WakeTimer}, recorder.wakes("mail"))
+		require.Equal(t, []time.Duration{0, 5*time.Second - time.Millisecond, 5*time.Second - time.Millisecond + overdueRetry}, recorder.times("mail"))
+	})
+}
+
+// Review round 1, finding 2: a due job the claims cannot take (another transaction holds its
+// row) is tried again with a doubling wait up to a second, not in a tight loop.
+func TestADueJobThatStaysLockedBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		due := make([]time.Duration, 0, 12)
+		for range 12 {
+			due = append(due, -time.Second)
+		}
+		store := &idleStore{nextRun: due}
+		feed := &handFeed{receivers: make(chan *WakeReceiver, 1)}
+		recorder := runInBubble(t, store, feed, map[string]QueueOptions{"mail": {}})
+		<-feed.receivers
+
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		times := recorder.times("mail")
+		gaps := make([]time.Duration, 0, len(times))
+		for index := 1; index < len(times); index++ {
+			gaps = append(gaps, times[index]-times[index-1])
+		}
+		milliseconds := func(values ...int) []time.Duration {
+			durations := make([]time.Duration, 0, len(values))
+			for _, value := range values {
+				durations = append(durations, time.Duration(value)*time.Millisecond)
+			}
+			return durations
+		}
+		require.Equal(t, milliseconds(10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000), gaps)
+	})
+}
+
 func TestThePollIntervalDefaultsToTheSafetyIntervalWithAWakeFeed(t *testing.T) {
 	withFeed, err := queuesWithDefaults(map[string]QueueOptions{"mail": {}, "reports": {PollInterval: time.Minute}}, true)
 	require.NoError(t, err)

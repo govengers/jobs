@@ -34,8 +34,9 @@ type Store interface {
 	// the schedule's error.
 	EnqueueDueSchedule(ctx context.Context, schedule Schedule) (bool, error)
 	// UntilNextRun returns how long, in the database's time, until the earliest pending job of
-	// queue whose run time is still in the future becomes runnable, and false when there is
-	// none. A worker with a WakeFeed arms its timer with it (J63).
+	// queue becomes runnable: zero or negative when one is due already (a claim may have run an
+	// instant before its run time, or another worker holds it), false when the queue has no
+	// pending job. A worker with a WakeFeed arms its timer with it (J63).
 	UntilNextRun(ctx context.Context, queue string) (time.Duration, bool, error)
 }
 
