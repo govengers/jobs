@@ -55,10 +55,18 @@ type Options struct {
 // concurrent use. Every label is a closed set: queues and kinds are declared in code, results
 // and operations are the jobs constants.
 //
+// The wake metrics count the claims of a running worker by what woke the queue (jobs.Wake) and
+// the jobs those claims found. With a WakeFeed, claimed_total{wake="poll"} staying near zero
+// while claimed_total{wake="notification"} grows shows the notifications do the work and the
+// safety poll only confirms an empty queue; operations_total{operation="listen"} counts the
+// listener's (re)connects and failures (J63).
+//
 //	<namespace>_jobs_attempts_total{queue,kind,result}
 //	<namespace>_jobs_attempt_duration_seconds{queue,kind}
 //	<namespace>_jobs_operations_total{operation,outcome}
 //	<namespace>_jobs_operation_duration_seconds{operation}
+//	<namespace>_jobs_wakes_total{queue,wake}
+//	<namespace>_jobs_claimed_total{queue,wake}
 //	<namespace>_jobs_depth_errors_total
 //	<namespace>_jobs_pending{queue}, _scheduled{queue}, _running{queue}, _oldest_pending_age_seconds{queue}
 type Metrics struct {
@@ -66,6 +74,8 @@ type Metrics struct {
 	attemptDurations   *prometheus.HistogramVec
 	operations         *prometheus.CounterVec
 	operationDurations *prometheus.HistogramVec
+	wakes              *prometheus.CounterVec
+	claimed            *prometheus.CounterVec
 }
 
 // New registers the metrics on options.Registerer. A failed registration, a duplicate for
@@ -81,7 +91,7 @@ func New(options *Options) (*Metrics, error) {
 		return nil, errors.New("prometheusadapter: DepthTimeout must not be negative")
 	}
 	metrics := newMetrics(options.Namespace)
-	collectors := []prometheus.Collector{metrics.attempts, metrics.attemptDurations, metrics.operations, metrics.operationDurations}
+	collectors := []prometheus.Collector{metrics.attempts, metrics.attemptDurations, metrics.operations, metrics.operationDurations, metrics.wakes, metrics.claimed}
 	if options.DepthSource != nil {
 		collectors = append(collectors, newDepthCollector(options))
 	}
@@ -123,6 +133,14 @@ func newMetrics(namespace string) *Metrics {
 			Namespace: namespace, Subsystem: subsystem, Name: "operation_duration_seconds",
 			Help: "Duration of the job worker's store operations.", Buckets: prometheus.DefBuckets,
 		}, []string{"operation"}),
+		wakes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystem, Name: "wakes_total",
+			Help: "Claims of the job worker by queue and what woke the queue.",
+		}, []string{"queue", "wake"}),
+		claimed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystem, Name: "claimed_total",
+			Help: "Jobs claimed by queue and what woke the queue.",
+		}, []string{"queue", "wake"}),
 	}
 }
 
@@ -138,7 +156,8 @@ func (m *Metrics) AttemptFinished(outcome *jobs.Outcome) {
 	}
 }
 
-// OperationFinished implements jobs.Observer.
+// OperationFinished implements jobs.Observer. A claim of a running worker also counts its wake
+// and the jobs it claimed; a queue with a label value Prometheus refuses is not counted there.
 func (m *Metrics) OperationFinished(operation *jobs.Operation) {
 	outcome := outcomeSuccess
 	if operation.Err != nil {
@@ -146,4 +165,13 @@ func (m *Metrics) OperationFinished(operation *jobs.Operation) {
 	}
 	m.operations.WithLabelValues(string(operation.Name), outcome).Inc()
 	m.operationDurations.WithLabelValues(string(operation.Name)).Observe(operation.Duration.Seconds())
+	if operation.Name != jobs.OperationClaim || operation.Wake == "" {
+		return
+	}
+	if counter, err := m.wakes.GetMetricWithLabelValues(operation.Queue, string(operation.Wake)); err == nil {
+		counter.Inc()
+	}
+	if counter, err := m.claimed.GetMetricWithLabelValues(operation.Queue, string(operation.Wake)); err == nil {
+		counter.Add(float64(operation.Count))
+	}
 }
